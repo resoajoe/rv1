@@ -115,10 +115,10 @@ python3 python/export_webgpu.py --checkpoint checkpoints/rv1_q3_high.pt
 ## Citation
 
 ```bibtex
-@misc{resoa2026rv1,
+@misc{cox2026rv1,
   title  = {Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming},
-  author = {Resoa Open Codec Research Group},
+  author = {Joe Cox},
   year   = {2026},
-  url    = {https://github.com/resoa/rv1}
+  url    = {https://github.com/resoajoe/rv1}
 }
 ```

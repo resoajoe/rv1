@@ -1,7 +1,9 @@
 # Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming
 
+**Author:** Joe Cox (Resoa Project)  
 **Target Venues:** arXiv (`cs.MM` / `cs.CR`) · IEEE Data Compression Conference (DCC)  
 **License:** Apache-2.0 with Defensive Patent Non-Assertion Covenant  
+**Repository:** `https://github.com/resoajoe/rv1`  
 **Reference Implementation:** Open-source PyTorch, C++17 (OpenSSL 3.6+ FIPS-203/204 + 32-bit rANS), and WebGPU WGSL
 
 ---
