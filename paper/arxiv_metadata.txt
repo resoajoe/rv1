@@ -1,0 +1,54 @@
+========================================================================
+ARXIV SUBMISSION METADATA (COPY-PASTE READY)
+========================================================================
+
+Upload File:
+  paper/rv1_arxiv_submission.tar.gz
+
+Primary Category:
+  cs.MM (Multimedia)
+
+Cross-List Category:
+  cs.CR (Cryptography and Security)
+
+License:
+  CC BY 4.0 (recommended) or arXiv.org perpetual, non-exclusive license
+
+Title:
+Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming
+
+Authors:
+Joe Cox
+
+Comments:
+5 pages, 4 figures, 4 tables. Reference implementation (PyTorch, C++17 OpenSSL 3.6+ FIPS-203/204 + 32-bit rANS, WebGPU WGSL shaders) and reproducible SVT-AV1/x265 benchmark suite openly released at https://github.com/resoajoe/rv1
+
+Abstract (plain text + LaTeX math, ready for arXiv form):
+Conventional hybrid video coding standards (HEVC, VVC, AV1) share a four-decade lineage of block partitioning, discrete cosine transforms (DCT), sub-pixel interpolation filters, and context-adaptive binary arithmetic coding (CABAC)--creating overlapping patent-licensing entanglement while relying on external cryptographic wrappers that break stream scalability and fail to authenticate decoded frames against tampering. Conversely, pixel-space neural video codecs exhaust consumer GPU memory at 4K and 8K resolutions due to $O(HW)$ intermediate activations. We present Resoa-V1 (RV1), an open-source, clean-room wavelet-conditioned neural video codec designed for 4K ($3840 \times 2160$) and 8K ($7680 \times 4320$) delivery. RV1 pairs a deterministic, integer-reversible 2-level LeGall 5/3 lifting wavelet front-end with a 123,728-parameter (247 KB FP16) depthwise-separable synthesis decoder, quantized latent optical-flow prediction inside a low-delay closed-GOP hierarchical pyramid ($\le 4$ hops), and a 2-pass parallel checkerboard 32-bit rANS entropy coder. Across measured evaluations on Apple M3 Max silicon, RV1 reduces peak FP16 decoder activation memory by exactly $16.0\times$ (173.8 MB at 4K; 695.3 MB at 8K), decodes at 5.47 ms (182.9 fps) at 1080p and 19.06 ms (52.5 fps) at 4K, and enables zero-transcode SFU layer dropping saving 58.0%--73.0% bitrate. Native NIST FIPS-203 ML-KEM-768 key exchange (0.031 ms encaps / 0.086 ms decaps) paired with a measure-preserving, format-compliant selective cipher incurs exactly 0.000% rANS bitrate overhead while collapsing unauthorized decodes from 30.26 dB (MS-SSIM 0.9542) to 6.18 dB (MS-SSIM 0.0952) with zero syntax errors. Finally, LL1-conditioned Wet-Paper Syndrome-Trellis Codes ($h=7$) embed full 3,309-byte NIST FIPS-204 ML-DSA-65 provenance signatures (0.533 ms sign / 0.092 ms verify) at 0.000% BER with $1.87\times$ lower PSNR degradation than naive LSB embedding. We report candid real-bitstream benchmarks against SVT-AV1 v4.3.0 and x265 and release the complete PyTorch, C++17/OpenSSL, and WebGPU WGSL stack under Apache-2.0 with a defensive patent non-assertion covenant.
+
+
+========================================================================
+ARXIV cs.MM ENDORSEMENT REQUEST EMAIL TEMPLATE
+========================================================================
+
+Subject: arXiv cs.MM endorsement request — Wavelet-conditioned neural video codec w/ PQC & STC provenance
+
+Hi [Dr. / Prof. Last Name],
+
+I'm reaching out to ask if you would be willing to endorse my first arXiv submission in cs.MM (cross-listed cs.CR).
+
+Title: "Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming"
+
+Summary:
+RV1 is an open-source, clean-room neural video codec combining a 2-level LeGall 5/3 lifting DWT front-end (cutting 4K/8K FP16 decoder activation memory by 16x and enabling zero-transcode SFU spatial layer dropping), a 123.7k-parameter depthwise-separable synthesis decoder, native NIST FIPS-203 ML-KEM-768 zero-overhead format-compliant selective encryption, and LL1-conditioned Wet-Paper Viterbi STC carrying FIPS-204 ML-DSA-65 frame provenance signatures.
+
+Everything — including the preprint PDF, LaTeX source, native C++17 rANS/OpenSSL PQC runtime, WebGPU WGSL shaders, and full reproducible SVT-AV1/x265 benchmarks — is openly available here for your review:
+  - Repository: https://github.com/resoajoe/rv1
+  - Preprint PDF: https://github.com/resoajoe/rv1/releases/tag/v1.0.0
+
+If you're comfortable endorsing the submission as appropriate for cs.MM, my arXiv endorsement link and code are:
+  - Endorsement URL: [PASTE ARXIV ENDORSEMENT URL HERE]
+  - Endorsement Code: [PASTE 6-CHAR CODE HERE]
+
+Thank you very much for your time,
+Joe Cox
