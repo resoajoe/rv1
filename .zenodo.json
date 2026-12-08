@@ -1,0 +1,27 @@
+{
+  "title": "Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming",
+  "description": "Open-source, clean-room wavelet-conditioned neural video codec designed for 4K/8K streaming with 16.0x lower FP16 decoder activation memory, a 123,728-parameter depthwise-separable synthesis decoder, zero-transcode SFU spatial layer dropping, native NIST FIPS-203 ML-KEM-768 format-compliant selective encryption (0.000% rANS bitrate overhead), and LL1-conditioned Wet-Paper Viterbi Syndrome-Trellis Codes carrying NIST FIPS-204 ML-DSA-65 frame provenance signatures. Includes PyTorch reference stack, C++17 OpenSSL 3.6+ PQC & 32-bit rANS runtime, WebGPU WGSL compute shaders, reproducible SVT-AV1/x265 benchmarks, and research preprint.",
+  "creators": [
+    {
+      "name": "Cox, Joe",
+      "affiliation": "Resoa Project"
+    }
+  ],
+  "license": "apache-2.0",
+  "upload_type": "software",
+  "access_right": "open",
+  "keywords": [
+    "video codec",
+    "neural video compression",
+    "lifting wavelet transform",
+    "post-quantum cryptography",
+    "ML-KEM-768",
+    "ML-DSA-65",
+    "syndrome-trellis codes",
+    "steganography",
+    "rANS",
+    "WebGPU",
+    "4K video",
+    "8K video"
+  ]
+}
