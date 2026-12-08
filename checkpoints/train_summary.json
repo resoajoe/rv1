@@ -1,0 +1,38 @@
+[
+  {
+    "name": "q3_high",
+    "lambda": 0.06,
+    "final_loss": 10.068422257900238,
+    "final_base_bpp": 0.19209483228623866,
+    "final_ll1_psnr_db": 26.15214381537036,
+    "train_seconds": 251.622522,
+    "detail_step": 0.012
+  },
+  {
+    "name": "q2_medhigh",
+    "lambda": 0.024,
+    "final_loss": 3.5884208232164383,
+    "final_base_bpp": 0.18785419780761003,
+    "final_ll1_psnr_db": 26.819194704734638,
+    "train_seconds": 87.405179,
+    "detail_step": 0.022
+  },
+  {
+    "name": "q1_medlow",
+    "lambda": 0.0095,
+    "final_loss": 1.3644240945577621,
+    "final_base_bpp": 0.17720590103417636,
+    "final_ll1_psnr_db": 27.377337353649743,
+    "train_seconds": 88.73028687499999,
+    "detail_step": 0.038
+  },
+  {
+    "name": "q0_low",
+    "lambda": 0.0035,
+    "final_loss": 0.5749971717596054,
+    "final_base_bpp": 0.1477783026173711,
+    "final_ll1_psnr_db": 27.481697437998935,
+    "train_seconds": 87.433077583,
+    "detail_step": 0.065
+  }
+]

@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.so
+*.dylib
+*.o
+build/
+.pytest_cache/
+*.rv1
+*.yuv
+*.mp4
+*.mkv
+checkpoints/*.pt
+!checkpoints/.gitkeep
+paper/figures/*.tmp
+.DS_Store
