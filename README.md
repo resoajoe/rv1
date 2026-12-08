@@ -3,6 +3,7 @@
 **A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming**
 
 [![License: Apache-2.0 + Patent Grant](https://img.shields.io/badge/License-Apache%202.0%20%2B%20Patent%20Grant-blue.svg)](LICENSE)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24963985.svg)](https://doi.org/10.5281/zenodo.24963985)
 
 Resoa-V1 (**RV1**) is an open-source, clean-room neural video codec engineered to avoid contested block-hybrid codec primitives (QTBT block splits, DCT/DST, sub-pixel FIR interpolation filters, loop filters, CABAC) while bringing three first-class capabilities into a single 4K/8K bitstream:
 
@@ -115,10 +116,13 @@ python3 python/export_webgpu.py --checkpoint checkpoints/rv1_q3_high.pt
 ## Citation
 
 ```bibtex
-@misc{cox2026rv1,
-  title  = {Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming},
-  author = {Joe Cox},
-  year   = {2026},
-  url    = {https://github.com/resoajoe/rv1}
+@software{cox2026rv1,
+  author    = {Joe Cox},
+  title     = {Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming},
+  year      = {2026},
+  publisher = {Zenodo},
+  version   = {v1.0.1},
+  doi       = {10.5281/zenodo.24963985},
+  url       = {https://doi.org/10.5281/zenodo.24963985}
 }
 ```

@@ -4,6 +4,7 @@
 **Target Venues:** arXiv (`cs.MM` / `cs.CR`) · IEEE Data Compression Conference (DCC)  
 **License:** Apache-2.0 with Defensive Patent Non-Assertion Covenant  
 **Repository:** `https://github.com/resoajoe/rv1`  
+**Archival DOI (Zenodo):** `https://doi.org/10.5281/zenodo.24963985`  
 **Reference Implementation:** Open-source PyTorch, C++17 (OpenSSL 3.6+ FIPS-203/204 + 32-bit rANS), and WebGPU WGSL
 
 ---
