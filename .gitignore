@@ -11,5 +11,6 @@ build/
 *.mkv
 checkpoints/*.pt
 !checkpoints/.gitkeep
+data/
 paper/figures/*.tmp
 .DS_Store

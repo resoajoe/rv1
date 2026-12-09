@@ -24,11 +24,11 @@
 
 namespace {
 
-constexpr uint32_t RANS_SCALE_BITS = 12;
-constexpr uint32_t RANS_M = 1u << RANS_SCALE_BITS;   // 4096
-constexpr uint32_t RANS_L = 1u << 16;                // 65536
+constexpr uint32_t RANS_SCALE_BITS = 14;
+constexpr uint32_t RANS_M = 1u << RANS_SCALE_BITS;   // 16384 (14-bit precision)
+constexpr uint32_t RANS_L = 1u << 18;                // 262144 (fits cleanly in uint32_t)
 constexpr int32_t  MAX_SYM_ABS = 127;                // [-127..+127] => 255 core symbols
-constexpr uint16_t ESC_SYM = 255;                    // Symbol 255 = escape for |x| > 127
+constexpr uint16_t ESC_SYM = 255;                    // Symbol 255 = escape for |x| > active_rad[s]
 constexpr uint16_t ALPHABET_SIZE = 256;
 constexpr int      NUM_SCALES = 64;
 constexpr double   SCALE_MIN = 0.11;
@@ -36,6 +36,7 @@ constexpr double   SCALE_MAX = 40.0;
 
 struct ScaleTableSet {
     double   scales[NUM_SCALES];
+    int32_t  active_rad[NUM_SCALES];
     uint16_t freq[NUM_SCALES][ALPHABET_SIZE];
     uint16_t cum[NUM_SCALES][ALPHABET_SIZE + 1];
     uint8_t  lut[NUM_SCALES][RANS_M];
@@ -52,31 +53,42 @@ struct ScaleTableSet {
             double sigma = std::exp(log_min + frac * (log_max - log_min));
             scales[s] = sigma;
 
-            double probs[ALPHABET_SIZE];
+            // Active symmetric support [-rad, +rad] prevents tail symbols from stealing probability mass
+            int32_t rad = std::min(MAX_SYM_ABS, std::max(1, static_cast<int32_t>(std::ceil(6.0 * sigma))));
+            active_rad[s] = rad;
+
+            double probs[ALPHABET_SIZE] = {0.0};
             double sum_p = 0.0;
-            for (int v = -MAX_SYM_ABS; v <= MAX_SYM_ABS; ++v) {
+            uint32_t active_count = 0;
+            for (int v = -rad; v <= rad; ++v) {
                 double upper = (static_cast<double>(v) + 0.5) / sigma * inv_sqrt2;
                 double lower = (static_cast<double>(v) - 0.5) / sigma * inv_sqrt2;
                 double p = 0.5 * (std::erf(upper) - std::erf(lower));
                 if (p < 1e-12) p = 1e-12;
                 probs[v + MAX_SYM_ABS] = p;
                 sum_p += p;
+                active_count++;
             }
             // Tail probability reserved for escape symbol
-            double tail = std::max(1.0 - sum_p, 1e-6);
+            double tail = std::max(1.0 - sum_p, 1e-7);
             probs[ESC_SYM] = tail;
             sum_p += tail;
+            active_count++;
 
-            // Normalize to sum exactly RANS_M with every symbol >= 1
             uint32_t total = 0;
-            int max_idx = MAX_SYM_ABS; // symbol 0 is peak
+            int max_idx = MAX_SYM_ABS;
             for (int i = 0; i < ALPHABET_SIZE; ++i) {
-                uint32_t f = static_cast<uint32_t>(std::llround((probs[i] / sum_p) * (RANS_M - ALPHABET_SIZE))) + 1;
-                freq[s][i] = static_cast<uint16_t>(f);
-                total += f;
-                if (freq[s][i] > freq[s][max_idx]) max_idx = i;
+                if (probs[i] <= 0.0) {
+                    freq[s][i] = 0;
+                } else {
+                    uint32_t f = static_cast<uint32_t>(
+                        std::llround((probs[i] / sum_p) * (RANS_M - active_count))
+                    ) + 1u;
+                    freq[s][i] = static_cast<uint16_t>(f);
+                    total += f;
+                    if (freq[s][i] > freq[s][max_idx]) max_idx = i;
+                }
             }
-            // Adjust peak symbol so sum == RANS_M exactly
             while (total > RANS_M) {
                 if (freq[s][max_idx] > 1) {
                     freq[s][max_idx]--;
@@ -161,8 +173,11 @@ int32_t rv1_rans_encode_gaussian(
 
     // Collect escapes in forward order so decoder pops them in forward order
     for (int32_t i = 0; i < count; ++i) {
+        uint8_t s_idx = scale_indices[i];
+        if (s_idx >= NUM_SCALES) s_idx = NUM_SCALES - 1;
+        int32_t rad = g_tables.active_rad[s_idx];
         int32_t v = symbols[i];
-        if (v < -MAX_SYM_ABS || v > MAX_SYM_ABS) {
+        if (v < -rad || v > rad) {
             write_zigzag_varint(esc_buf, v);
         }
     }
@@ -172,8 +187,9 @@ int32_t rv1_rans_encode_gaussian(
     for (int32_t i = count - 1; i >= 0; --i) {
         uint8_t s_idx = scale_indices[i];
         if (s_idx >= NUM_SCALES) s_idx = NUM_SCALES - 1;
+        int32_t rad = g_tables.active_rad[s_idx];
         int32_t v = symbols[i];
-        uint16_t sym = (v >= -MAX_SYM_ABS && v <= MAX_SYM_ABS)
+        uint16_t sym = (v >= -rad && v <= rad)
                            ? static_cast<uint16_t>(v + MAX_SYM_ABS)
                            : ESC_SYM;
 

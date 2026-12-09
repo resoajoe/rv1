@@ -186,41 +186,45 @@ class NaturalSpectrumVideoDataset(Dataset):
 
 
 class ExternalVideoDataset(Dataset):
-    """Loads clips from real .mp4/.mkv/.y4m video files (e.g. UVG 4K / BVI-DVC)."""
+    """Pre-caches real .mp4/.mkv/.y4m video files (e.g. Xiph/UVG/BVI-DVC) in RAM for fast GPU training."""
 
     def __init__(self, video_dir: str, clip_len: int = 5, patch_size: int = 256, samples_per_epoch: int = 256):
         self.files: List[str] = []
         for ext in ("*.mp4", "*.mkv", "*.mov", "*.y4m"):
-            self.files.extend(glob.glob(os.path.join(video_dir, ext)))
+            self.files.extend(sorted(glob.glob(os.path.join(video_dir, ext))))
         if not self.files:
             raise FileNotFoundError(f"No video files found in {video_dir}")
         self.clip_len = clip_len
         self.patch_size = patch_size
         self.samples_per_epoch = samples_per_epoch
 
+        # Pre-load frames into RAM as uint8 [T, H, W, 3] for zero disk/decode bottleneck
+        self.videos: List[np.ndarray] = []
+        for path in self.files:
+            cap = cv2.VideoCapture(path)
+            frames = []
+            while len(frames) < 64:
+                ok, bgr = cap.read()
+                if not ok:
+                    break
+                frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            cap.release()
+            if len(frames) >= clip_len:
+                self.videos.append(np.stack(frames, axis=0))
+        if not self.videos:
+            raise RuntimeError(f"Could not decode >= {clip_len} frames from videos in {video_dir}")
+
     def __len__(self) -> int:
         return self.samples_per_epoch
 
     def __getitem__(self, idx: int) -> torch.Tensor:
-        path = self.files[idx % len(self.files)]
-        cap = cv2.VideoCapture(path)
-        n_frames = max(int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), self.clip_len)
-        start = np.random.randint(0, max(1, n_frames - self.clip_len))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start)
-        frames = []
-        for _ in range(self.clip_len):
-            ok, bgr = cap.read()
-            if not ok:
-                break
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-            frames.append(rgb)
-        cap.release()
-        while len(frames) < self.clip_len:
-            frames.append(frames[-1])
-        H, W, _ = frames[0].shape
-        y0 = np.random.randint(0, max(1, H - self.patch_size + 1))
-        x0 = np.random.randint(0, max(1, W - self.patch_size + 1))
-        arr = np.stack(
-            [f[y0 : y0 + self.patch_size, x0 : x0 + self.patch_size].transpose(2, 0, 1) for f in frames], axis=0
-        )
+        vid = self.videos[idx % len(self.videos)]
+        T, H, W, _ = vid.shape
+        start = int(np.random.randint(0, max(1, T - self.clip_len + 1)))
+        y0 = int(np.random.randint(0, max(1, H - self.patch_size + 1)))
+        x0 = int(np.random.randint(0, max(1, W - self.patch_size + 1)))
+        patch = vid[start : start + self.clip_len, y0 : y0 + self.patch_size, x0 : x0 + self.patch_size]
+        if np.random.random() < 0.5:
+            patch = patch[:, :, ::-1, :]
+        arr = np.ascontiguousarray(patch.transpose(0, 3, 1, 2), dtype=np.float32) / 255.0
         return torch.from_numpy(arr)

@@ -26,13 +26,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rv1_core import ResoaV1Codec
 from rv1_dataset import ExternalVideoDataset, NaturalSpectrumVideoDataset
 
-# Standard 4-point RV1 operating schedule (lambda -> matched Level-1 detail quantization step)
-# Note: factor 4x relative to full-res MSE since LL1 has H/2 x W/2 = 1/4 full-frame pixels
+# Unified 4-point RV1 R-D schedule (single source of truth for train_summary.json & benchmarks).
+# Trains q0_low first until converged, then warm-starts monotonically upward through q1 -> q2 -> q3.
 DEFAULT_RD_SCHEDULE = [
-    {"name": "q3_high", "lambda": 0.0600, "detail_step": 0.012},
-    {"name": "q2_medhigh", "lambda": 0.0240, "detail_step": 0.022},
-    {"name": "q1_medlow", "lambda": 0.0095, "detail_step": 0.038},
-    {"name": "q0_low", "lambda": 0.0035, "detail_step": 0.065},
+    {"name": "q0_low", "lambda": 0.0035, "detail_step": 0.090},
+    {"name": "q1_medlow", "lambda": 0.0120, "detail_step": 0.055},
+    {"name": "q2_medhigh", "lambda": 0.0350, "detail_step": 0.032},
+    {"name": "q3_high", "lambda": 0.1000, "detail_step": 0.018},
 ]
 
 
