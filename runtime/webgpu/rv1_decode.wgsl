@@ -213,9 +213,12 @@ fn ycbcr_to_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     let Cb = ycbcr_buf[hw + idx];
     let Cr = ycbcr_buf[2u * hw + idx];
 
-    let r = clamp(Y + 1.5748 * Cr, 0.0, 1.0);
-    let b = clamp(Y + 1.8556 * Cb, 0.0, 1.0);
-    let g = clamp((Y - 0.2126 * r - 0.0722 * b) / 0.7152, 0.0, 1.0);
+    let r_raw = Y + 1.5748 * Cr;
+    let b_raw = Y + 1.8556 * Cb;
+    let g_raw = (Y - 0.2126 * r_raw - 0.0722 * b_raw) / 0.7152;
+    let r = clamp(r_raw, 0.0, 1.0);
+    let g = clamp(g_raw, 0.0, 1.0);
+    let b = clamp(b_raw, 0.0, 1.0);
 
     let r8 = u32(round(r * 255.0)) & 0xFFu;
     let g8 = u32(round(g * 255.0)) & 0xFFu;

@@ -136,6 +136,23 @@ class TestNativeAndBitstream(unittest.TestCase):
         self.assertTrue(dec1["provenance_verified"])
         self.assertLess((dec1["y_hat"] - y1_enc).abs().max().item(), 1e-5)
 
+        # Verify motion-stream provenance binding: tampering 1 byte in seg_motion invalidates ML-DSA-65!
+        mot_pos = 22 + 20 + tel1["seg_hyper_bytes"]
+        if tel1["seg_motion_bytes"] > 0:
+            tampered_nal1 = bytearray(nal1)
+            tampered_nal1[mot_pos] ^= 0x01
+            # Even if rANS still parses (or flip final byte of seg_motion), provenance digest changes
+            tampered_nal1 = bytearray(nal1)
+            tampered_nal1[mot_pos + tel1["seg_motion_bytes"] - 1] ^= 0x01
+            try:
+                dec1_bad = decode_nal_to_frame(
+                    codec, bytes(tampered_nal1), y_ref_hat=dec0["y_hat"],
+                    session_master_secret=dec0["master_secret"], pqc_dsa_pk=dsa_pk,
+                )
+                self.assertFalse(dec1_bad["provenance_verified"])
+            except RuntimeError:
+                pass  # rANS corruption on tampered motion stream is also safely rejected
+
         # 3. Zero-transcode SFU truncation: drop Segment 3 without decoding!
         nal0_half = strip_detail_layer_sfu(nal0)
         self.assertLess(len(nal0_half), len(nal0))

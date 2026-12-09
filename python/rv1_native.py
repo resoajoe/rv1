@@ -144,6 +144,128 @@ _lib.rv1_inv_dwt_2level_ycbcr_to_rgb_mt.argtypes = [
 ]
 _lib.rv1_inv_dwt_2level_ycbcr_to_rgb_mt.restype = ctypes.c_int32
 
+_lib.rv1_rans_encode_gaussian_idx_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+]
+_lib.rv1_rans_encode_gaussian_idx_mt.restype = ctypes.c_int32
+
+_lib.rv1_rans_decode_gaussian_idx_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_int32),
+]
+_lib.rv1_rans_decode_gaussian_idx_mt.restype = ctypes.c_int32
+
+_lib.rv1_rans_encode_checkerboard_idx_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+]
+_lib.rv1_rans_encode_checkerboard_idx_mt.restype = ctypes.c_int32
+
+_lib.rv1_rans_decode_checkerboard_idx_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_int32),
+]
+_lib.rv1_rans_decode_checkerboard_idx_mt.restype = ctypes.c_int32
+
+_lib.rv1_rans_decode_checkerboard_idx_f16_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_uint16),
+]
+_lib.rv1_rans_decode_checkerboard_idx_f16_mt.restype = ctypes.c_int32
+
+_lib.rv1_hyperprior_encrypt.argtypes = [
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_int32),
+]
+_lib.rv1_hyperprior_encrypt.restype = ctypes.c_int32
+
+_lib.rv1_hyperprior_decrypt.argtypes = [
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_int32),
+]
+_lib.rv1_hyperprior_decrypt.restype = ctypes.c_int32
+
+_lib.rv1_stc_embed_viterbi_h7.argtypes = [
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.POINTER(ctypes.c_double),
+]
+_lib.rv1_stc_embed_viterbi_h7.restype = ctypes.c_int32
+
+_lib.rv1_inv_dwt_2level_v13_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_uint16),
+]
+_lib.rv1_inv_dwt_2level_v13_mt.restype = ctypes.c_int32
+
+_lib.rv1_predict_detail_from_ycbcr_ref_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_uint16),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_float),
+]
+_lib.rv1_predict_detail_from_ycbcr_ref_mt.restype = ctypes.c_int32
+
 _lib.rv1_mlkem768_keygen.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
 _lib.rv1_mlkem768_keygen.restype = ctypes.c_int32
 
@@ -413,6 +535,287 @@ def stc_gather_lsb_native(coeffs_flat: np.ndarray, seed: int, use_n: int) -> np.
 
 _REUSABLE_RGB_CACHE: dict = {}
 _REUSABLE_DETAIL_CACHE: dict = {}
+_REUSABLE_PRED_CACHE: dict = {}
+_REUSABLE_YCBCR_CACHE: dict = {}
+_REUSABLE_LL1_CACHE: dict = {}
+_REUSABLE_LL1_F16_CACHE: dict = {}
+
+
+def _get_pool_slot(cache: dict, key, shape: Tuple[int, ...], dtype, max_slots: int = 8) -> np.ndarray:
+    slots = cache.get(key)
+    if slots is None:
+        slots = []
+        cache[key] = slots
+    for idx in range(len(slots)):
+        if sys.getrefcount(slots[idx]) == 2:
+            return slots[idx]
+    arr = np.empty(shape, dtype=dtype)
+    if len(slots) < max_slots:
+        slots.append(arr)
+    return arr
+
+
+def rans_encode_checkerboard_idx_mt(
+    sym_chw: np.ndarray,
+    sidx_chw: np.ndarray,
+    parity: int,
+    num_stripes: int = 8,
+    sign_key: bytes = None,
+    frame_nonce: int = 0,
+) -> bytes:
+    syms = np.ascontiguousarray(sym_chw, dtype=np.int32)
+    sidx = np.ascontiguousarray(sidx_chw, dtype=np.uint8)
+    C, H, W = syms.shape
+    half_n = C * H * (W // 2)
+    cap = max(4 * half_n + 8192, 16384)
+    out = np.empty(cap, dtype=np.uint8)
+    written = _lib.rv1_rans_encode_checkerboard_idx_mt(
+        syms.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        sidx.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        int(C),
+        int(H),
+        int(W),
+        int(parity),
+        int(num_stripes),
+        sign_key,
+        ctypes.c_uint64(frame_nonce),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        cap,
+    )
+    if written < 0:
+        raise RuntimeError("rv1_rans_encode_checkerboard_idx_mt overflow")
+    return out[:written].tobytes()
+
+
+def rans_decode_checkerboard_idx_mt(
+    data: bytes,
+    sidx_chw: np.ndarray,
+    parity: int,
+    out_chw: np.ndarray,
+    sign_key: bytes = None,
+    frame_nonce: int = 0,
+) -> None:
+    buf = np.frombuffer(data, dtype=np.uint8)
+    sidx = np.ascontiguousarray(sidx_chw, dtype=np.uint8)
+    C, H, W = sidx.shape
+    if out_chw.dtype == np.float16:
+        rc = _lib.rv1_rans_decode_checkerboard_idx_f16_mt(
+            buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            int(buf.size),
+            sidx.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            int(C),
+            int(H),
+            int(W),
+            int(parity),
+            sign_key,
+            ctypes.c_uint64(frame_nonce),
+            out_chw.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+        )
+    else:
+        rc = _lib.rv1_rans_decode_checkerboard_idx_mt(
+            buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            int(buf.size),
+            sidx.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            int(C),
+            int(H),
+            int(W),
+            int(parity),
+            sign_key,
+            ctypes.c_uint64(frame_nonce),
+            out_chw.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+    if rc != 0:
+        raise RuntimeError("rv1_rans_decode_checkerboard_idx_mt failed")
+
+
+def hyperprior_encrypt_native(z_int: np.ndarray, k_enc: bytes, frame_id: int) -> np.ndarray:
+    zc = np.ascontiguousarray(z_int, dtype=np.int32)
+    C, H, W = zc.shape
+    out = np.empty_like(zc)
+    rc = _lib.rv1_hyperprior_encrypt(
+        zc.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        int(C),
+        int(H * W),
+        k_enc,
+        ctypes.c_uint64(frame_id),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_hyperprior_encrypt failed")
+    return out
+
+
+def hyperprior_decrypt_native(z_enc: np.ndarray, k_enc: bytes, frame_id: int) -> np.ndarray:
+    zc = np.ascontiguousarray(z_enc, dtype=np.int32)
+    C, H, W = zc.shape
+    out = np.empty_like(zc)
+    rc = _lib.rv1_hyperprior_decrypt(
+        zc.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        int(C),
+        int(H * W),
+        k_enc,
+        ctypes.c_uint64(frame_id),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_hyperprior_decrypt failed")
+    return out
+
+
+def stc_embed_viterbi_h7_native(
+    cover_bits: np.ndarray,
+    costs: np.ndarray,
+    msg_bits: np.ndarray,
+    w: int,
+    h_cols: Tuple[int, ...],
+) -> Tuple[np.ndarray, float]:
+    M = int(msg_bits.shape[0])
+    N = M * w
+    cb = np.ascontiguousarray(cover_bits[:N], dtype=np.uint8)
+    cs = np.ascontiguousarray(costs[:N], dtype=np.float32)
+    mb = np.ascontiguousarray(msg_bits, dtype=np.uint8)
+    cols = np.ascontiguousarray(np.array(h_cols, dtype=np.uint32))
+    out = np.empty(N, dtype=np.uint8)
+    total_cost = ctypes.c_double(0.0)
+    rc = _lib.rv1_stc_embed_viterbi_h7(
+        cb.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        cs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        mb.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        M,
+        int(w),
+        cols.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        ctypes.byref(total_cost),
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_stc_embed_viterbi_h7 failed")
+    return out, float(total_cost.value)
+
+
+def predict_detail_from_ycbcr_ref_mt(
+    ycbcr_ref_3: np.ndarray,
+    flow_half_2: np.ndarray,
+    pad_h: int,
+    pad_w: int,
+    reuse_buffers: bool = True,
+) -> np.ndarray:
+    yc = np.ascontiguousarray(ycbcr_ref_3, dtype=np.float32)
+    fl_f32_ptr = None
+    fl_f16_ptr = None
+    if flow_half_2.dtype == np.float16:
+        fl = np.ascontiguousarray(flow_half_2, dtype=np.float16)
+        fl_f16_ptr = fl.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
+    else:
+        fl = np.ascontiguousarray(flow_half_2, dtype=np.float32)
+        fl_f32_ptr = fl.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    shape = (9, pad_h // 2, pad_w // 2)
+    out = _get_pool_slot(_REUSABLE_PRED_CACHE, (pad_h, pad_w), shape, np.float32) if reuse_buffers else np.empty(shape, dtype=np.float32)
+    rc = _lib.rv1_predict_detail_from_ycbcr_ref_mt(
+        yc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        fl_f32_ptr,
+        fl_f16_ptr,
+        int(pad_h),
+        int(pad_w),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_predict_detail_from_ycbcr_ref_mt failed")
+    return out
+
+
+def inv_dwt_2level_v13_mt(
+    b_hat_12: np.ndarray,
+    q_detail_9: np.ndarray,
+    pred_detail_9: np.ndarray,
+    detail_step: float,
+    chroma_step_scale: float,
+    pad_h: int,
+    pad_w: int,
+    orig_h: int,
+    orig_w: int,
+    need_half_rgb: bool = False,
+    need_ll1: bool = True,
+    need_ycbcr_padded: bool = False,
+    reuse_buffers: bool = True,
+    ll1_f16: bool = False,
+):
+    b_c = np.ascontiguousarray(b_hat_12, dtype=np.float32)
+    q_ptr = None
+    if q_detail_9 is not None:
+        q_c = np.ascontiguousarray(q_detail_9, dtype=np.int32)
+        q_ptr = q_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+    p_ptr = None
+    if pred_detail_9 is not None:
+        p_c = np.ascontiguousarray(pred_detail_9, dtype=np.float32)
+        p_ptr = p_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+    key = (orig_h, orig_w)
+    if reuse_buffers:
+        slots = _REUSABLE_RGB_CACHE.get(key)
+        if slots is None:
+            slots = []
+            _REUSABLE_RGB_CACHE[key] = slots
+        out_rgb, out_half = None, None
+        for idx in range(len(slots)):
+            if sys.getrefcount(slots[idx][0]) == 2 and sys.getrefcount(slots[idx][1]) == 2:
+                out_rgb, out_half = slots[idx]
+                break
+        if out_rgb is None:
+            out_rgb = np.empty((3, orig_h, orig_w), dtype=np.float32)
+            out_half = np.empty((3, (orig_h + 1) // 2, (orig_w + 1) // 2), dtype=np.float32)
+            if len(slots) < 8:
+                slots.append((out_rgb, out_half))
+    else:
+        out_rgb = np.empty((3, orig_h, orig_w), dtype=np.float32)
+        out_half = np.empty((3, (orig_h + 1) // 2, (orig_w + 1) // 2), dtype=np.float32)
+
+    half_ptr = out_half.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if need_half_rgb else None
+    out_ll1 = None
+    ll1_ptr = None
+    ll1_f16_ptr = None
+    if need_ll1:
+        ll1_shape = (3, pad_h // 2, pad_w // 2)
+        if ll1_f16:
+            out_ll1 = (
+                _get_pool_slot(_REUSABLE_LL1_F16_CACHE, (pad_h, pad_w), ll1_shape, np.float16)
+                if reuse_buffers
+                else np.empty(ll1_shape, dtype=np.float16)
+            )
+            ll1_f16_ptr = out_ll1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
+        else:
+            out_ll1 = (
+                _get_pool_slot(_REUSABLE_LL1_CACHE, (pad_h, pad_w), ll1_shape, np.float32)
+                if reuse_buffers
+                else np.empty(ll1_shape, dtype=np.float32)
+            )
+            ll1_ptr = out_ll1.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+    out_ycbcr = None
+    ycbcr_ptr = None
+    if need_ycbcr_padded:
+        y_shape = (3, pad_h, pad_w)
+        out_ycbcr = _get_pool_slot(_REUSABLE_YCBCR_CACHE, (pad_h, pad_w), y_shape, np.float32) if reuse_buffers else np.empty(y_shape, dtype=np.float32)
+        ycbcr_ptr = out_ycbcr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+    rc = _lib.rv1_inv_dwt_2level_v13_mt(
+        b_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        q_ptr,
+        p_ptr,
+        ctypes.c_float(detail_step),
+        ctypes.c_float(chroma_step_scale),
+        int(pad_h),
+        int(pad_w),
+        int(orig_h),
+        int(orig_w),
+        out_rgb.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        half_ptr,
+        ll1_ptr,
+        ycbcr_ptr,
+        ll1_f16_ptr,
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_inv_dwt_2level_v13_mt failed")
+    return out_rgb, (out_half if need_half_rgb else None), out_ll1, out_ycbcr
 
 
 def inv_dwt_2level_ycbcr_to_rgb_mt(

@@ -18,8 +18,9 @@ from typing import Dict, Tuple
 import numpy as np
 
 try:
-    from rv1_native import stc_extract_h7_native, stc_gather_lsb_native
+    from rv1_native import stc_embed_viterbi_h7_native, stc_extract_h7_native, stc_gather_lsb_native
 except Exception:
+    stc_embed_viterbi_h7_native = None
     stc_extract_h7_native = None
     stc_gather_lsb_native = None
 
@@ -67,6 +68,13 @@ def stc_embed_viterbi(
     assert h == 7 and w in STC_H_HAT_H7, f"Unsupported (h={h}, w={w})"
 
     cols = STC_H_HAT_H7[w]
+    if stc_embed_viterbi_h7_native is not None:
+        stego_native, cost_native = stc_embed_viterbi_h7_native(cover_bits, costs, message_bits, w, cols)
+        if cover_bits.shape[0] > N:
+            full_out = cover_bits.copy()
+            full_out[:N] = stego_native
+            return full_out, cost_native
+        return stego_native, cost_native
     num_states = 1 << h
     state_mask = num_states - 1
     states = np.arange(num_states, dtype=np.int32)

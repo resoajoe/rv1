@@ -61,14 +61,14 @@ class TestRV1Core(unittest.TestCase):
         self.assertEqual((x_int - x_int_rec).abs().max().item(), 0)
 
     def test_lightweight_decoder_param_budget(self):
-        dec = LightweightSynthesisDecoder(latent_ch=192, out_ch=12)
+        dec = LightweightSynthesisDecoder(latent_ch=64, out_ch=12)
         n_params = sum(p.numel() for p in dec.parameters())
         print(f"[INFO] LightweightSynthesisDecoder parameters: {n_params:,}")
         self.assertLess(n_params, 150_000)
 
-        y = torch.randn(1, 192, 4, 4)
+        y = torch.randn(1, 64, 4, 4)
         b_hat = dec(y)
-        self.assertEqual(tuple(b_hat.shape), (1, 12, 32, 32))
+        self.assertEqual(tuple(b_hat.shape), (1, 12, 16, 16))
 
     def test_4k_padding_alignment(self):
         # 4K UHD 3840x2160 is NOT divisible by 128 in height (2160 % 128 == 112)
@@ -150,8 +150,8 @@ class TestRV1Core(unittest.TestCase):
         f0 = torch.rand(1, 3, 128, 128)
         f1 = torch.clamp(f0 + 0.02 * torch.randn_like(f0), 0.0, 1.0)
         with torch.no_grad():
-            out0 = codec.forward_frame(f0, y_ref_hat=None, detail_step=0.02)
-            out1 = codec.forward_frame(f1, y_ref_hat=out0["y_hat"], detail_step=0.02)
+            out0 = codec.forward_frame(f0, ll1_ref_hat=None, detail_step=0.02)
+            out1 = codec.forward_frame(f1, ll1_ref_hat=out0["ll1_hat"], detail_step=0.02)
         self.assertEqual(tuple(out0["rgb_hat"].shape), (1, 3, 128, 128))
         self.assertEqual(tuple(out1["rgb_hat"].shape), (1, 3, 128, 128))
         self.assertGreater(out0["bpp"].item(), 0.0)
