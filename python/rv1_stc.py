@@ -12,9 +12,16 @@ syndrome multiplication: m = H c* (mod 2) in O(N) XOR operations.
 from __future__ import annotations
 
 import hashlib
+import math
 from typing import Dict, Tuple
 
 import numpy as np
+
+try:
+    from rv1_native import stc_extract_h7_native, stc_gather_lsb_native
+except Exception:
+    stc_extract_h7_native = None
+    stc_gather_lsb_native = None
 
 # Optimal dual-BCH / Filler-tabled submatrices H_hat (height h = 7, 128 trellis states)
 # Each entry is a list of `w` columns represented as 7-bit integers (bit 0 = top row).
@@ -120,13 +127,15 @@ def stc_embed_viterbi(
 def stc_extract(stego_bits: np.ndarray, num_msg_bits: int, h: int = 7, w: int = 4) -> np.ndarray:
     """
     Exact O(N) STC syndrome extraction: m = H @ stego_bits (mod 2).
-    Requires ZERO wet/dry mask or original cover information.
+    Uses native C++17 implementation when available (< 0.3 ms for 4K ML-DSA-65).
     """
     assert h == 7 and w in STC_H_HAT_H7
     cols = STC_H_HAT_H7[w]
     M = num_msg_bits
     N = M * w
     assert stego_bits.shape[0] >= N
+    if stc_extract_h7_native is not None:
+        return stc_extract_h7_native(stego_bits[:N], M, w, cols)
 
     msg = np.zeros(M, dtype=np.uint8)
     state = 0
@@ -139,6 +148,31 @@ def stc_extract(stego_bits: np.ndarray, num_msg_bits: int, h: int = 7, w: int = 
         msg[block] = state & 1
         state >>= 1
     return msg
+
+
+def _stc_coprime_indices(key: bytes, total_n: int, use_n: int) -> np.ndarray:
+    """
+    Deterministic O(use_n) keyed bijection matching rv1_stc_gather_lsb_fast in C++.
+    Avoids O(total_n) permutation allocation (150ms -> <0.5ms at 4K!).
+    """
+    seed = int.from_bytes(hashlib.shake_256(key + b"|RV1_STC_COPRIME|").digest(8), "big")
+    # Match splitmix64 exactly
+    def splitmix64(x: int) -> Tuple[int, int]:
+        x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        z = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        return x, (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+    st, r0 = splitmix64(seed)
+    start = r0 % total_n
+    st, r1 = splitmix64(st)
+    stride = (r1 % total_n) | 1
+    while math.gcd(stride, total_n) != 1:
+        stride = (stride + 1) % total_n
+        if stride == 0:
+            stride = 1
+    idx = (start + np.arange(use_n, dtype=np.uint64) * np.uint64(stride)) % np.uint64(total_n)
+    return idx.astype(np.int64)
 
 
 def _stc_permutation(key: bytes, length: int) -> np.ndarray:
@@ -236,13 +270,12 @@ def embed_wet_paper_stc_subbands(
     is_wet = (q_flat == 0) | (var_map < variance_thresh)
     costs_all = np.where(is_wet, wet_cost, base_cost)
 
-    # Deterministic permutation seeded by k_steg (and optionally conditioned on decoded ll1_hat!)
-    if ll1_hat is not None:
-        perm = _ll1_texture_priority_indices(ll1_hat, k_steg, total_n)
-    else:
-        perm = _stc_permutation(k_steg, total_n)
+    # Deterministic keyed cover positions (fast O(use_n) coprime stride unless ll1_hat ranking requested)
     use_n = M * w
-    sel = perm[:use_n]
+    if ll1_hat is not None:
+        sel = _ll1_texture_priority_indices(ll1_hat, k_steg, total_n)[:use_n]
+    else:
+        sel = _stc_coprime_indices(k_steg, total_n, use_n)
 
     cover_bits = (np.abs(q_flat[sel]) & 1).astype(np.uint8)
     sel_costs = costs_all[sel]
@@ -308,11 +341,14 @@ def extract_wet_paper_stc_subbands(
         w = max(k for k in STC_H_HAT_H7 if k <= w)
 
     if ll1_hat is not None:
-        perm = _ll1_texture_priority_indices(ll1_hat, k_steg, total_n)
+        sel = _ll1_texture_priority_indices(ll1_hat, k_steg, total_n)[: M * w]
+        stego_bits = (np.abs(q_flat[sel]) & 1).astype(np.uint8)
+    elif stc_gather_lsb_native is not None:
+        seed = int.from_bytes(hashlib.shake_256(k_steg + b"|RV1_STC_COPRIME|").digest(8), "big")
+        stego_bits = stc_gather_lsb_native(q_flat, seed, M * w)
     else:
-        perm = _stc_permutation(k_steg, total_n)
-    sel = perm[: M * w]
-    stego_bits = (np.abs(q_flat[sel]) & 1).astype(np.uint8)
+        sel = _stc_coprime_indices(k_steg, total_n, M * w)
+        stego_bits = (np.abs(q_flat[sel]) & 1).astype(np.uint8)
     msg_bits = stc_extract(stego_bits, M, h=h, w=w)
     raw = np.packbits(msg_bits, bitorder="little").tobytes()
     hdr_len = int.from_bytes(raw[:2], "little")

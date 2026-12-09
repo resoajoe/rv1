@@ -1,5 +1,5 @@
 {
-  "version": "1.1-empirical",
+  "version": "1.2-speed-and-rd",
   "exp1_rd_comparison": {
     "dataset": "Held-out Xiph/SVT real camera footage (in_to_tree_1080p, pedestrian_area_1080p)",
     "resolution": "1024x576",
@@ -8,42 +8,42 @@
     "rv1": [
       {
         "point": "q0_low",
-        "lambda": 0.0035,
-        "detail_step": 0.09,
-        "bpp": 0.29464,
-        "psnr_db": 25.85,
-        "ms_ssim": 0.8705,
-        "vmaf": 17.2,
+        "lambda": 0.004,
+        "detail_step": 0.16,
+        "bpp": 0.14839,
+        "psnr_db": 28.07,
+        "ms_ssim": 0.916,
+        "vmaf": 37.3,
         "stc_verified": "2/2"
       },
       {
         "point": "q1_medlow",
-        "lambda": 0.012,
-        "detail_step": 0.055,
-        "bpp": 0.57409,
-        "psnr_db": 26.74,
-        "ms_ssim": 0.8899,
-        "vmaf": 25.0,
+        "lambda": 0.014,
+        "detail_step": 0.1,
+        "bpp": 0.26476,
+        "psnr_db": 29.11,
+        "ms_ssim": 0.9351,
+        "vmaf": 51.3,
         "stc_verified": "2/2"
       },
       {
         "point": "q2_medhigh",
-        "lambda": 0.035,
-        "detail_step": 0.032,
-        "bpp": 1.25787,
-        "psnr_db": 27.35,
-        "ms_ssim": 0.9045,
-        "vmaf": 29.3,
+        "lambda": 0.042,
+        "detail_step": 0.065,
+        "bpp": 0.45532,
+        "psnr_db": 29.77,
+        "ms_ssim": 0.9456,
+        "vmaf": 58.0,
         "stc_verified": "2/2"
       },
       {
         "point": "q3_high",
-        "lambda": 0.1,
-        "detail_step": 0.018,
-        "bpp": 2.41311,
-        "psnr_db": 27.84,
-        "ms_ssim": 0.9145,
-        "vmaf": 33.4,
+        "lambda": 0.12,
+        "detail_step": 0.042,
+        "bpp": 0.80751,
+        "psnr_db": 30.35,
+        "ms_ssim": 0.9529,
+        "vmaf": 63.0,
         "stc_verified": "2/2"
       }
     ],
@@ -110,43 +110,43 @@
     "sfu_layer_drop": [
       {
         "point": "q0_low",
-        "full_bpp": 0.29464,
-        "sfu_base_bpp": 0.11061,
-        "bitrate_saved_pct": 62.5,
-        "full_decode_psnr_db": 25.85,
-        "sfu_fullres_upscaled_psnr_db": 25.54,
-        "sfu_halfres_vs_halfgt_psnr_db": 26.1
+        "full_bpp": 0.14839,
+        "sfu_base_bpp": 0.09614,
+        "bitrate_saved_pct": 35.2,
+        "full_decode_psnr_db": 28.07,
+        "sfu_fullres_upscaled_psnr_db": 27.75,
+        "sfu_halfres_vs_halfgt_psnr_db": 28.7
       },
       {
         "point": "q1_medlow",
-        "full_bpp": 0.57409,
-        "sfu_base_bpp": 0.13371,
-        "bitrate_saved_pct": 76.7,
-        "full_decode_psnr_db": 26.74,
-        "sfu_fullres_upscaled_psnr_db": 26.28,
-        "sfu_halfres_vs_halfgt_psnr_db": 26.92
+        "full_bpp": 0.26476,
+        "sfu_base_bpp": 0.14521,
+        "bitrate_saved_pct": 45.2,
+        "full_decode_psnr_db": 29.11,
+        "sfu_fullres_upscaled_psnr_db": 28.54,
+        "sfu_halfres_vs_halfgt_psnr_db": 29.55
       },
       {
         "point": "q2_medhigh",
-        "full_bpp": 1.25787,
-        "sfu_base_bpp": 0.15744,
-        "bitrate_saved_pct": 87.5,
-        "full_decode_psnr_db": 27.35,
-        "sfu_fullres_upscaled_psnr_db": 26.72,
-        "sfu_halfres_vs_halfgt_psnr_db": 27.45
+        "full_bpp": 0.45532,
+        "sfu_base_bpp": 0.19419,
+        "bitrate_saved_pct": 57.4,
+        "full_decode_psnr_db": 29.77,
+        "sfu_fullres_upscaled_psnr_db": 28.96,
+        "sfu_halfres_vs_halfgt_psnr_db": 30.05
       },
       {
         "point": "q3_high",
-        "full_bpp": 2.41311,
-        "sfu_base_bpp": 0.18305,
-        "bitrate_saved_pct": 92.4,
-        "full_decode_psnr_db": 27.84,
-        "sfu_fullres_upscaled_psnr_db": 27.06,
-        "sfu_halfres_vs_halfgt_psnr_db": 27.85
+        "full_bpp": 0.80751,
+        "sfu_base_bpp": 0.23948,
+        "bitrate_saved_pct": 70.3,
+        "full_decode_psnr_db": 30.35,
+        "sfu_fullres_upscaled_psnr_db": 29.3,
+        "sfu_halfres_vs_halfgt_psnr_db": 30.41
       }
     ],
-    "bpp_ratio_rv1_vs_av1_low": 7.88,
-    "bpp_ratio_rv1_vs_av1_high": 17.11,
+    "bpp_ratio_rv1_vs_av1_low": 3.97,
+    "bpp_ratio_rv1_vs_av1_high": 5.72,
     "bd_rate_rv1_vs_av1_psnr_pct": null,
     "bd_rate_rv1_vs_av1_msssim_pct": null,
     "bd_rate_x265_vs_av1_psnr_pct": 34.92,
@@ -251,81 +251,81 @@
         "resolution": "1080p",
         "width": 1920,
         "height": 1080,
-        "iframe_nal_bytes": 456412,
-        "pframe_nal_bytes": 571010,
+        "iframe_nal_bytes": 167722,
+        "pframe_nal_bytes": 153481,
         "iframe_provenance_verified": true,
         "iframe_decode_ms": {
-          "pqc_kem_kdf_ms": 0.15,
-          "rans_and_context_base_ms": 17.19,
-          "neural_synthesis_ms": 2.0,
-          "rans_detail_ms": 10.74,
-          "stc_and_mldsa65_ms": 50.95,
-          "inverse_dwt_and_color_ms": 11.54,
-          "total_end_to_end_ms": 95.42
+          "pqc_kem_kdf_ms": 0.14,
+          "rans_and_context_base_ms": 7.74,
+          "neural_synthesis_ms": 1.88,
+          "rans_detail_ms": 2.59,
+          "stc_and_mldsa65_ms": 1.55,
+          "inverse_dwt_and_color_ms": 2.71,
+          "total_end_to_end_ms": 12.66
         },
         "pframe_decode_ms": {
-          "pqc_kem_kdf_ms": 0.02,
-          "rans_and_context_base_ms": 21.25,
-          "neural_synthesis_ms": 2.57,
-          "rans_detail_ms": 13.73,
+          "pqc_kem_kdf_ms": 0.01,
+          "rans_and_context_base_ms": 10.2,
+          "neural_synthesis_ms": 1.88,
+          "rans_detail_ms": 2.7,
           "stc_and_mldsa65_ms": 0.0,
-          "inverse_dwt_and_color_ms": 7.59,
-          "total_end_to_end_ms": 48.08
+          "inverse_dwt_and_color_ms": 2.82,
+          "total_end_to_end_ms": 15.11
         },
-        "pframe_e2e_fps": 20.8,
-        "pframe_gpu_synth_plus_idwt_ms": 10.16
+        "pframe_e2e_fps": 66.18,
+        "pframe_gpu_synth_plus_idwt_ms": 4.7
       },
       {
         "resolution": "4K UHD",
         "width": 3840,
         "height": 2160,
-        "iframe_nal_bytes": 294169,
-        "pframe_nal_bytes": 303751,
+        "iframe_nal_bytes": 223422,
+        "pframe_nal_bytes": 167071,
         "iframe_provenance_verified": true,
         "iframe_decode_ms": {
           "pqc_kem_kdf_ms": 0.15,
-          "rans_and_context_base_ms": 44.08,
-          "neural_synthesis_ms": 5.89,
-          "rans_detail_ms": 14.07,
-          "stc_and_mldsa65_ms": 199.44,
-          "inverse_dwt_and_color_ms": 26.54,
-          "total_end_to_end_ms": 295.31
+          "rans_and_context_base_ms": 15.62,
+          "neural_synthesis_ms": 3.48,
+          "rans_detail_ms": 7.76,
+          "stc_and_mldsa65_ms": 3.63,
+          "inverse_dwt_and_color_ms": 9.36,
+          "total_end_to_end_ms": 28.81
         },
         "pframe_decode_ms": {
-          "pqc_kem_kdf_ms": 0.02,
-          "rans_and_context_base_ms": 46.24,
-          "neural_synthesis_ms": 5.67,
-          "rans_detail_ms": 15.76,
+          "pqc_kem_kdf_ms": 0.01,
+          "rans_and_context_base_ms": 18.29,
+          "neural_synthesis_ms": 3.43,
+          "rans_detail_ms": 6.9,
           "stc_and_mldsa65_ms": 0.0,
-          "inverse_dwt_and_color_ms": 20.17,
-          "total_end_to_end_ms": 92.63
+          "inverse_dwt_and_color_ms": 9.43,
+          "total_end_to_end_ms": 31.36
         },
-        "pframe_e2e_fps": 10.8,
-        "pframe_gpu_synth_plus_idwt_ms": 25.84
+        "pframe_e2e_fps": 31.89,
+        "pframe_gpu_synth_plus_idwt_ms": 12.86
       }
     ]
   },
   "exp3_pqc_overhead": {
-    "ml_kem_768_encaps_ms": 0.0293,
-    "ml_kem_768_decaps_ms": 0.0844,
+    "ml_kem_768_encaps_ms": 0.0283,
+    "ml_kem_768_decaps_ms": 0.0836,
     "ml_kem_768_ct_bytes": 1088,
-    "ml_dsa_65_sign_ms": 0.635,
-    "ml_dsa_65_verify_ms": 0.0918,
+    "ml_dsa_65_sign_ms": 0.6037,
+    "ml_dsa_65_verify_ms": 0.0903,
     "ml_dsa_65_sig_bytes": 3309,
     "pqc_header_bpp_4k_gop32": 3.32e-05,
     "pqc_header_bpp_8k_gop32": 8.29e-06,
-    "base_rans_bytes_plaintext": 5977,
-    "base_rans_bytes_encrypted": 5977,
+    "base_rans_bytes_plaintext": 7560,
+    "base_rans_bytes_encrypted": 7560,
     "selective_enc_overhead_pct": 0.0
   },
   "exp4_security_audit": {
     "syntax_parse_errors": 0,
-    "authorized_psnr_db": 27.44,
-    "authorized_ms_ssim": 0.8871,
-    "wrong_key_psnr_db": 10.38,
-    "wrong_key_ms_ssim": 0.374,
-    "unkeyed_psnr_db": 10.43,
-    "unkeyed_ms_ssim": 0.349
+    "authorized_psnr_db": 29.53,
+    "authorized_ms_ssim": 0.9339,
+    "wrong_key_psnr_db": 10.46,
+    "wrong_key_ms_ssim": 0.3668,
+    "unkeyed_psnr_db": 10.41,
+    "unkeyed_ms_ssim": 0.3643
   },
   "exp5_stc_ablation_real_1080p": {
     "source": "Native 1080p Xiph real camera frames (in_to_tree_1080p.mkv, pedestrian_area_1080p.mkv)",

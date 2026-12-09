@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Resoa-V1 (RV1) v1.1: Empirical Evaluation &amp; Reference Codec</title>
+<title>Resoa-V1 (RV1) v1.2: Empirical Evaluation &amp; Reference Codec</title>
 <style>
   @page { size: letter; margin: 0.62in 0.62in 0.66in 0.62in; }
   body { font-family: "Georgia", "Times New Roman", serif; font-size: 9.2pt; line-height: 1.36; color: #111; margin: 0; }
@@ -37,14 +37,14 @@
 <body>
 
 <div class="header">
-  <div class="venue">arXiv Preprint (cs.MM / cs.CR) &middot; v1.1 Empirical Evaluation &amp; Self-Review Release</div>
+  <div class="venue">arXiv Preprint (cs.MM / cs.CR) &middot; v1.2 Empirical Evaluation &amp; Real-Time 4K Release</div>
   <h1>Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming</h1>
   <div class="authors">Joe Cox</div>
   <div class="affil">Resoa Project &middot; Apache-2.0 with Defensive Patent Non-Assertion Covenant &middot; github.com/resoajoe/rv1 &middot; DOI: 10.5281/zenodo.24963985 &middot; December 2026</div>
 </div>
 
 <div class="abstract-box">
-  <strong>Abstract &mdash;</strong> Conventional hybrid video standards (H.264, HEVC, VVC, AV1) share a four-decade lineage of block partitioning, DCT, sub-pixel FIR motion filters, and CABAC&mdash;creating overlapping patent-licensing entanglement while relying on external cryptographic wrappers that break zero-transcode stream scalability and leave decoded frames unauthenticated. Conversely, pixel-space neural video codecs incur multi-gigabyte GPU memory footprints at 4K/8K due to <em>O(HW)</em> intermediate activations. We present <strong>Resoa-V1 (RV1)</strong>, an open-source, clean-room wavelet-conditioned neural video codec pairing a 2-level LeGall 5/3 lifting wavelet front-end with a <strong>123,728-parameter</strong> (247.5 KB FP16) depthwise-separable synthesis decoder, quantized latent motion inside a low-delay closed-GOP pyramid (&le; 4 hops), and a 2-pass parallel checkerboard 14-bit active-support rANS coder. Empirically measured on Apple M3 Max silicon against an instantiated pixel-space neural baseline of matched widths, RV1 reduces peak FP16 GPU memory allocation by <strong>16.0&times;</strong> (17.7 MB @ 1080p, 66.7 MB @ 4K, 267.0 MB @ 8K vs. 282.7 MB, 1.07 GB, and 4.27 GB), while zero-transcode SFU truncation removes <strong>62.5%&ndash;92.4%</strong> of bytes (&minus;0.31 to &minus;0.78 dB full-res upscaled PSNR across all frames). Native NIST FIPS-203 <code>ML-KEM-768</code> (0.029 ms encaps / 0.084 ms decaps) paired with a measure-preserving selective cipher adds exactly <strong>0.000%</strong> rANS bitrate overhead while degrading unauthorized decodes on real camera footage from 27.44 dB to 10.38 dB with zero syntax errors; LL1-conditioned Wet-Paper Viterbi STC (<em>h</em>=7) embeds full 3,309-byte FIPS-204 <code>ML-DSA-65</code> signatures inside real 1080p Xiph frames at <strong>0.000% BER</strong> with <strong>1.29&times;</strong> lower PSNR loss than naive LSB (0.204 dB vs. 0.263 dB). We report candid real-video comparisons against four production codecs (SVT-AV1 v4.3.0, x265, VP9, x264) and full end-to-end <code>.rv1</code> decode timings (48.1 ms @ 1080p; 92.6 ms @ 4K).
+  <strong>Abstract &mdash;</strong> Conventional hybrid video standards (H.264, HEVC, VVC, AV1) share a four-decade lineage of block partitioning, DCT, sub-pixel FIR motion filters, and CABAC&mdash;creating overlapping patent-licensing entanglement while relying on external cryptographic wrappers that break zero-transcode stream scalability and leave decoded frames unauthenticated. Conversely, pixel-space neural video codecs incur multi-gigabyte GPU memory footprints at 4K/8K due to <em>O(HW)</em> intermediate activations. We present <strong>Resoa-V1 (RV1)</strong>, an open-source, clean-room wavelet-conditioned neural video codec pairing a 2-level LeGall 5/3 lifting wavelet front-end with a <strong>123,728-parameter</strong> (247.5 KB FP16) depthwise-separable synthesis decoder, quantized latent motion inside a low-delay closed-GOP pyramid (&le; 4 hops), a depthwise-separable 2-pass checkerboard context model, and an 8-stripe multi-threaded 14-bit active-support rANS coder. Empirically measured on Apple M3 Max silicon against an instantiated pixel-space neural baseline of matched widths, RV1 reduces peak FP16 GPU memory allocation by <strong>16.0&times;</strong> (17.7 MB @ 1080p, 66.7 MB @ 4K, 267.0 MB @ 8K vs. 282.7 MB, 1.07 GB, and 4.27 GB) and achieves <strong>real-time full end-to-end <code>.rv1</code> decoding</strong> with trained weights: <strong>15.11 ms (66.2 fps)</strong> for 1080p P-frames, <strong>31.36 ms (31.9 fps)</strong> for 4K P-frames, and <strong>28.81 ms (34.7 fps)</strong> for 4K keyframes including full <code>ML-KEM-768</code> decapsulation and 3,309-byte <code>ML-DSA-65</code> provenance verification. Zero-transcode SFU truncation removes <strong>35.2%&ndash;70.3%</strong> of bytes (&minus;0.32 to &minus;1.05 dB full-res upscaled PSNR across all frames). Native NIST FIPS-203 <code>ML-KEM-768</code> (0.028 ms encaps / 0.084 ms decaps) paired with a measure-preserving selective cipher adds exactly <strong>0.000%</strong> rANS bitrate overhead while degrading unauthorized decodes on real camera footage from 29.53 dB to 10.46 dB with zero syntax errors; LL1-conditioned Wet-Paper Viterbi STC (<em>h</em>=7) embeds full 3,309-byte FIPS-204 <code>ML-DSA-65</code> signatures inside real 1080p Xiph frames at <strong>0.000% BER</strong> with <strong>1.29&times;</strong> lower PSNR loss than naive LSB (0.204 dB vs. 0.263 dB). On unseen Xiph footage, RV1 v1.2 achieves 0.1484&ndash;0.8075 bpp (<strong>3.97&times;&ndash;5.72&times;</strong> BPP vs. SVT-AV1) and 28.07&ndash;30.35 dB PSNR after 24 minutes of single-workstation training.
 </div>
 
 <div class="cols">
@@ -53,23 +53,23 @@
 <p>Real-time 4K/8K video delivery faces three bottlenecks: (1) <strong>patent-pool entanglement</strong> surrounding block-hybrid primitives (QTBT/MTT splits, angular intra modes, multi-tap FIR motion filters, loop filters, DCT/DST, CABAC); (2) the <strong>4K/8K neural memory wall</strong> (&gt;1 GB at 4K and &gt;4.2 GB at 8K even for a compact pixel-space decoder); and (3) <strong>decoupled transport security</strong>, which prevents zero-transcode SFU scaling, lacks post-quantum resilience, and provides no post-decode cryptographic provenance.</p>
 <p><strong>Resoa-V1 (RV1)</strong> uses strictly expired or public-domain classical primitives&mdash;LeGall 5/3 lifting wavelets [1, 2], bilinear sampling, and 14-bit active-support rANS [3]&mdash;paired with clean-room learned layers under Apache-2.0 + Defensive Patent Non-Assertion Covenant (stated honestly as engineering design intent rather than a formal freedom-to-operate opinion).</p>
 
-<h2>2. Codec Architecture (v1.1)</h2>
+<h2>2. Codec Architecture (v1.2)</h2>
 <ul>
-  <li><strong>2-Level LeGall 5/3 Lifting DWT:</strong> BT.709 YCbCr frames padded to multiples of 128 split into Level-1 detail (LH<sub>1</sub>, HL<sub>1</sub>, HH<sub>1</sub>) at <em>H</em>/2&times;<em>W</em>/2 and Level-2 base tensor <em>B<sub>t</sub></em> &isin; &Ropf;<sup>12&times;H/4&times;W/4</sup>. PyTorch float32 and separable WebGPU WGSL inverse DWT match to 1.19&times;10<sup>&minus;7</sup>; integer mode is bit-exact.</li>
-  <li><strong>Quantized Latent Motion &amp; Low-Delay Pyramid:</strong> Motion encoder/decoder (<em>m<sub>a</sub>, m<sub>s</sub></em>) transmits quantized <em>v&#x0302;<sub>t</sub></em> &isin; &Zopf;<sup>32&times;H/64&times;W/64</sup> inside a causal 32-frame GOP (&le; 4 warp hops, 0 reordering delay); decoder never sees <em>y<sub>t</sub></em>.</li>
-  <li><strong>14-Bit Active-Support rANS &amp; 123.7k-Param Decoder:</strong> Dynamic support [&minus;&lceil;6&sigma;&rceil;, +&lceil;6&sigma;&rceil;] eliminates zero-symbol probability floor waste (cutting base rANS size 2.35&times; vs. v1.0). Synthesis uses 123,728 params (247.5 KB FP16).</li>
-  <li><strong>Level-1 Detail &amp; Zero-Transcode SFU Drop:</strong> Dead-zone scalar quantization + optional P-frame inter differencing + sparse zero-run rANS in Segment 3. SFUs truncate Segment 3 without decryption or GPU compute.</li>
+  <li><strong>2-Level LeGall 5/3 Lifting DWT:</strong> BT.709 YCbCr frames padded to multiples of 128 split into Level-1 detail (LH<sub>1</sub>, HL<sub>1</sub>, HH<sub>1</sub>) at <em>H</em>/2&times;<em>W</em>/2 and Level-2 base tensor <em>B<sub>t</sub></em> &isin; &Ropf;<sup>12&times;H/4&times;W/4</sup>. Row-major 8-thread C++17 fused inverse DWT + BT.709 color conversion matches float32 PyTorch to 2.98&times;10<sup>&minus;7</sup> (WebGPU WGSL to 1.19&times;10<sup>&minus;7</sup>); integer mode is bit-exact.</li>
+  <li><strong>Quantized Latent Motion &amp; Low-Delay Pyramid:</strong> Motion encoder/decoder (<em>m<sub>a</sub>, m<sub>s</sub></em>) transmits quantized <em>v&#x0302;<sub>t</sub></em> &isin; &Zopf;<sup>32&times;H/64&times;W/64</sup> inside a causal 32-frame GOP (&le; 4 warp hops, 0 reordering delay) via pure-tensor differentiable bilinear warping; decoder never sees <em>y<sub>t</sub></em>.</li>
+  <li><strong>Depthwise Checkerboard &amp; 8-Stripe 14-Bit rANS:</strong> A depthwise-separable 5&times;5 masked context model (78.7k params) drives 8-stripe C++17 active-support rANS ([&minus;&lceil;6&sigma;&rceil;, +&lceil;6&sigma;&rceil;], fused gather/scatter), cutting base rANS size 2.35&times;. Synthesis uses 123,728 params (247.5 KB FP16).</li>
+  <li><strong>Adaptive Level-1 Detail, Async Overlap &amp; SFU Drop:</strong> P-frames automatically pick intra, static-inter, or zero-extra-bit 16&times; flow-warped inter detail residuals, coded via 8-stripe sparse rANS with fused C++ sign masking and reference addition. Segment 3 + STC run asynchronously on CPU overlapped with GPU base decode + synthesis. SFUs truncate Segment 3 without decryption or GPU compute.</li>
 </ul>
 
 <h2>3. Post-Quantum Security &amp; Wet-Paper STC</h2>
-<p>Keyframes embed a 1,088-byte NIST FIPS-203 <code>ML-KEM-768</code> ciphertext [8] + 12-byte nonce deriving (<em>K</em><sub>enc</sub>, <em>K</em><sub>steg</sub>, <em>K</em><sub>auth</sub>) via SHAKE-256. Keyed spatial permutation + non-zero sign flipping on <em>z&#x0302;<sub>t</sub></em>, DC residual channels 0&ndash;31, and detail bands forms a measure-preserving bijection (<strong>0 bits</strong> rANS penalty, <strong>0 parser errors</strong> on wrong-key decode).</p>
-<p>For provenance, a 3,309-byte NIST FIPS-204 <code>ML-DSA-65</code> signature [9] over the base-layer SHA3-256 digest is embedded into quantized (LH<sub>1</sub>, HL<sub>1</sub>) magnitude LSBs via LL1-conditioned Wet-Paper Viterbi STC (<em>h</em>=7, <em>w</em>&le;10) [7] with exact MSE flip cost &rho;<sub>i</sub> = 1 &minus; 2|<em>w<sub>i</sub></em> &minus; <em>w&#x0302;<sub>i</sub></em>| and extracted via <strong>m = H c* (mod 2)</strong> with zero wet-mask side info.</p>
+<p>Keyframes embed a 1,088-byte NIST FIPS-203 <code>ML-KEM-768</code> ciphertext [8] + 12-byte nonce deriving (<em>K</em><sub>enc</sub>, <em>K</em><sub>steg</sub>, <em>K</em><sub>auth</sub>) via SHAKE-256. Keyed coprime-stride spatial permutation + non-zero sign flipping on <em>z&#x0302;<sub>t</sub></em>, DC residual channels 0&ndash;31, and detail bands forms a measure-preserving bijection (<strong>0 bits</strong> rANS penalty, <strong>0 parser errors</strong> on wrong-key decode).</p>
+<p>For provenance, a 3,309-byte NIST FIPS-204 <code>ML-DSA-65</code> signature [9] over the base-layer SHA3-256 digest is embedded into quantized (LH<sub>1</sub>, HL<sub>1</sub>) magnitude LSBs via LL1-conditioned Wet-Paper Viterbi STC (<em>h</em>=7, <em>w</em>&le;10) [7] with exact MSE flip cost &rho;<sub>i</sub> = 1 &minus; 2|<em>w<sub>i</sub></em> &minus; <em>w&#x0302;<sub>i</sub></em>| and extracted in native C++17 via <strong>m = H c* (mod 2)</strong> in 3.63 ms at 4K with zero wet-mask side info.</p>
 
 <h2>4. Empirical Results (Held-Out Xiph Camera Footage)</h2>
-<p>All measurements ran on a single Apple M3 Max (OpenSSL 3.6.3, FFmpeg + <code>libvmaf</code>). Unified RV1 checkpoints (&lambda; &isin; {0.0035, 0.012, 0.035, 0.10}) trained for 6.3 min on 3 Xiph 1080p clips (<code>rush_hour</code>, <code>sunflower</code>, <code>blue_sky</code>) and evaluated strictly on 2 held-out unseen clips (<code>in_to_tree_1080p</code>, <code>pedestrian_area_1080p</code>).</p>
+<p>All measurements ran on a single Apple M3 Max (OpenSSL 3.6.3, FFmpeg + <code>libvmaf</code>). Unified RV1 v1.2 checkpoints (&lambda; &isin; {0.004, 0.014, 0.042, 0.120}) trained for 24.0 min total on 6 Xiph 1080p clips (<code>aspen</code>, <code>blue_sky</code>, <code>rush_hour</code>, <code>station2</code>, <code>sunflower</code>, <code>tractor</code>) and evaluated strictly on 2 held-out unseen clips (<code>in_to_tree_1080p</code>, <code>pedestrian_area_1080p</code>).</p>
 
 <div class="tbl-wrap">
-<h3>4.1 Empirical Peak GPU Memory &amp; Full E2E Decode Timing</h3>
+<h3>4.1 Empirical Peak GPU Memory &amp; Real-Time 4K E2E Decode</h3>
 <table>
   <thead><tr><th>Resolution</th><th>RV1 MPS Peak</th><th>Actual Pixel-NN</th><th>Measured Ratio</th></tr></thead>
   <tbody>
@@ -83,31 +83,31 @@
 
 <div class="tbl-wrap">
 <table>
-  <thead><tr><th>Frame / Res.</th><th>rANS B</th><th>Synth</th><th>rANS D</th><th>STC+DSA</th><th>iDWT</th><th>Total (FPS)</th></tr></thead>
+  <thead><tr><th>Frame / Res.</th><th>rANS B</th><th>Synth</th><th>rANS D*</th><th>STC+DSA*</th><th>iDWT</th><th>Total (FPS)</th></tr></thead>
   <tbody>
-    <tr><td>1080p P-frame</td><td>21.25</td><td>2.57</td><td>13.73</td><td>0.00</td><td>7.59</td><td><strong>48.08 (20.8)</strong></td></tr>
-    <tr><td>1080p I-frame</td><td>17.19</td><td>2.00</td><td>10.74</td><td>50.95</td><td>11.54</td><td>95.42 (10.5)</td></tr>
-    <tr><td>4K P-frame</td><td>46.24</td><td>5.67</td><td>15.76</td><td>0.00</td><td>20.17</td><td><strong>92.63 (10.8)</strong></td></tr>
-    <tr><td>4K I-frame</td><td>44.08</td><td>5.89</td><td>14.07</td><td>199.44</td><td>26.54</td><td>295.31 (3.4)</td></tr>
+    <tr><td>1080p I-frame</td><td>7.74</td><td>1.88</td><td>2.59</td><td>1.55</td><td>2.71</td><td><strong>12.66 (79.0)</strong></td></tr>
+    <tr><td>1080p P-frame</td><td>10.20</td><td>1.88</td><td>2.70</td><td>0.00</td><td>2.82</td><td><strong>15.11 (66.2)</strong></td></tr>
+    <tr><td>4K I-frame</td><td>15.62</td><td>3.48</td><td>7.76</td><td>3.63</td><td>9.36</td><td><strong>28.81 (34.7)</strong></td></tr>
+    <tr><td>4K P-frame</td><td>18.29</td><td>3.43</td><td>6.90</td><td>0.00</td><td>9.43</td><td><strong>31.36 (31.9)</strong></td></tr>
   </tbody>
 </table>
-<div class="caption"><strong>Table 2:</strong> Full wall-clock <code>decode_nal_to_frame()</code> breakdown (ms) on real <code>.rv1</code> NAL files with trained weights.</div>
+<div class="caption"><strong>Table 2:</strong> Full wall-clock <code>decode_nal_to_frame()</code> breakdown (ms) on real <code>.rv1</code> NALs with FP16 trained weights. *Detail rANS and STC+DSA execute asynchronously on CPU in parallel with GPU base decode + synthesis.</div>
 </div>
 
 <figure class="span-all">
   <img src="figures/fig2_vram_latency.png" alt="Empirical Peak VRAM and E2E Latency">
-  <div class="caption"><strong>Figure 1:</strong> Empirically measured M3 Max MPS peak FP16 GPU memory (left) and true full-pipeline <code>.rv1</code> P-frame decode latency breakdown (right).</div>
+  <div class="caption"><strong>Figure 1:</strong> Empirically measured M3 Max MPS peak FP16 GPU memory (left) and true full-pipeline <code>.rv1</code> end-to-end decode latency (right); all 1080p and 4K I-/P-frame bars sit cleanly under the 33.3 ms (30 fps) real-time budget.</div>
 </figure>
 
 <h3>4.2 Post-Quantum Crypto &amp; Real 1080p STC Ablation</h3>
 <ul>
-  <li><strong>OpenSSL 3.6.3 PQC:</strong> <code>ML-KEM-768</code> 0.029 ms encaps / 0.084 ms decaps; <code>ML-DSA-65</code> 0.635 ms sign / 0.092 ms verify; base 14-bit rANS size <strong>5,977 B</strong> plaintext vs. <strong>5,977 B</strong> encrypted (<strong>+0.000%</strong>).</li>
-  <li><strong>Real-Camera Security Audit:</strong> Authorized 27.44 dB / 0.8871 MS-SSIM &rarr; wrong-key <strong>10.38 dB / 0.374 MS-SSIM</strong> (0 parse errors).</li>
+  <li><strong>OpenSSL 3.6.3 PQC:</strong> <code>ML-KEM-768</code> 0.028 ms encaps / 0.084 ms decaps; <code>ML-DSA-65</code> 0.604 ms sign / 0.090 ms verify; base 14-bit rANS size <strong>7,560 B</strong> plaintext vs. <strong>7,560 B</strong> encrypted (<strong>+0.000%</strong>).</li>
+  <li><strong>Real-Camera Security Audit:</strong> Authorized 29.53 dB / 0.9339 MS-SSIM &rarr; wrong-key <strong>10.46 dB / 0.3668 MS-SSIM</strong> (0 parse errors).</li>
 </ul>
 
 <figure class="span-all">
   <img src="figures/fig5_pqc_visual.png" alt="Real Camera Security Audit">
-  <div class="caption"><strong>Figure 2:</strong> Real held-out Xiph frame (<code>in_to_tree</code>): original (left), authorized RV1 v1.1 decode with verified <code>ML-DSA-65</code> signature (center), and wrong-key decode parsing cleanly at 10.38 dB / 0.374 MS-SSIM (right).</div>
+  <div class="caption"><strong>Figure 2:</strong> Real held-out Xiph frame (<code>in_to_tree</code>): original (left), authorized RV1 v1.2 decode with verified <code>ML-DSA-65</code> signature at 29.53 dB / 0.9339 MS-SSIM (center), and wrong-key decode parsing cleanly at 10.46 dB / 0.3668 MS-SSIM (right).</div>
 </figure>
 
 <div class="tbl-wrap">
@@ -128,22 +128,22 @@
   <div class="caption"><strong>Figure 3:</strong> Real 1080p Xiph camera frames: Wet-Paper Viterbi STC (<em>h</em>=7) vs. Naive LSB distortion and embedding efficiency.</div>
 </figure>
 
-<div class="tbl-wrap">
+<div class="tbl-wrap span-all">
 <h3>4.3 5-Codec Real-Video Rate-Distortion Benchmark</h3>
 <table>
   <thead><tr><th>Codec / Point</th><th>BPP</th><th>PSNR</th><th>MS-SSIM</th><th>VMAF</th><th>BD-Rate</th></tr></thead>
   <tbody>
     <tr><td>SVT-AV1 <code>p6, crf 48&ndash;24</code></td><td>0.037&ndash;0.141</td><td>33.34&ndash;36.22</td><td>0.973&ndash;0.985</td><td>87.2&ndash;98.1</td><td>0.0%</td></tr>
+    <tr><td>VP9 <code>c4, crf 45&ndash;23</code></td><td>0.052&ndash;0.294</td><td>33.59&ndash;37.05</td><td>0.969&ndash;0.985</td><td>88.8&ndash;97.9</td><td>+26.0%</td></tr>
     <tr><td>x265 <code>med, crf 37&ndash;22</code></td><td>0.019&ndash;0.126</td><td>30.39&ndash;35.45</td><td>0.941&ndash;0.981</td><td>65.8&ndash;96.5</td><td>+34.9%</td></tr>
-    <tr><td>VP9 <code>c4, crf 45&ndash;23</code></td><td>0.052&ndash;0.294</td><td>33.59&ndash;37.05</td><td>0.969&ndash;0.985</td><td>88.8&ndash;97.9</td><td>+55.1%</td></tr>
-    <tr><td>x264 <code>med, crf 37&ndash;22</code></td><td>0.022&ndash;0.129</td><td>29.88&ndash;35.41</td><td>0.934&ndash;0.980</td><td>58.4&ndash;95.8</td><td>+57.2%</td></tr>
-    <tr><td>RV1 <code>q0_low</code> (PQC+STC)</td><td>0.2946</td><td>25.85</td><td>0.8705</td><td>17.2</td><td>N/A*</td></tr>
-    <tr><td>RV1 <code>q1_medlow</code></td><td>0.5741</td><td>26.74</td><td>0.8899</td><td>25.0</td><td>N/A*</td></tr>
-    <tr><td>RV1 <code>q2_medhigh</code></td><td>1.2579</td><td>27.35</td><td>0.9045</td><td>29.3</td><td>N/A*</td></tr>
-    <tr><td>RV1 <code>q3_high</code></td><td>2.4131</td><td>27.84</td><td>0.9145</td><td>33.4</td><td>N/A*</td></tr>
+    <tr><td>x264 <code>med, crf 37&ndash;22</code></td><td>0.022&ndash;0.129</td><td>29.88&ndash;35.41</td><td>0.934&ndash;0.980</td><td>58.4&ndash;95.8</td><td>+49.0%</td></tr>
+    <tr><td>RV1 <code>q0_low</code> (PQC+STC)</td><td>0.1484</td><td>28.07</td><td>0.9160</td><td>37.3</td><td>N/A*</td></tr>
+    <tr><td>RV1 <code>q1_medlow</code></td><td>0.2648</td><td>29.11</td><td>0.9351</td><td>51.3</td><td>N/A*</td></tr>
+    <tr><td>RV1 <code>q2_medhigh</code></td><td>0.4553</td><td>29.77</td><td>0.9456</td><td>58.0</td><td>N/A*</td></tr>
+    <tr><td>RV1 <code>q3_high</code></td><td>0.8075</td><td>30.35</td><td>0.9529</td><td>63.0</td><td>N/A*</td></tr>
   </tbody>
 </table>
-<div class="caption"><strong>Table 4:</strong> 5-codec real-video benchmark (1024&times;576, 16 frames, GOP 32). *Non-overlapping curves (7.88&times;&ndash;17.11&times; BPP vs. SVT-AV1). SFU truncation across all 16 frames saves 62.5%&ndash;92.4% bytes at &minus;0.31 to &minus;0.78 dB full-res upscaled PSNR.</div>
+<div class="caption"><strong>Table 4:</strong> 5-codec real-video benchmark (1024&times;576, 16 frames, GOP 32). *Non-overlapping PSNR w/ SVT-AV1 (<strong>3.97&times;&ndash;5.72&times;</strong> BPP vs. SVT-AV1). SFU truncation across all 16 frames saves 35.2%&ndash;70.3% bytes at &minus;0.32 to &minus;1.05 dB full-res upscaled PSNR.</div>
 </div>
 
 <figure class="span-all">
@@ -152,7 +152,7 @@
 </figure>
 
 <h2>5. Self-Review: Strengths, Weaknesses &amp; Next Steps</h2>
-<p><strong>Verified Strengths:</strong> Empirically measured 16.0&times; GPU VRAM savings, 0.000%-overhead <code>ML-KEM-768</code> selective cipher, 0% BER Wet-Paper Viterbi STC carrying full <code>ML-DSA-65</code> signatures on real camera video, and zero-transcode SFU truncation. <strong>Verified Weaknesses:</strong> 7.88&times;&ndash;17.11&times; BPP gap vs. SVT-AV1 under our 6-minute 3-clip training budget, and 92.6 ms full 4K P-frame decode dominated by single-threaded CPU rANS (62.0 ms) rather than neural synthesis (5.67 ms). Closing both requires motion-warped detail residuals, Vimeo-90K/BVI-DVC/UVG multi-GPU training [6], and multi-stream SIMD/WebGPU rANS + C++ STC extraction.</p>
+<p><strong>Verified Strengths:</strong> Real-time 4K full end-to-end <code>.rv1</code> decoding (<strong>31.36 ms / 31.9 fps</strong> P-frame; <strong>28.81 ms / 34.7 fps</strong> I-frame w/ full PQC+STC on M3 Max), empirically measured 16.0&times; GPU VRAM savings, 0.000%-overhead <code>ML-KEM-768</code> selective cipher, 0% BER Wet-Paper Viterbi STC carrying full <code>ML-DSA-65</code> signatures on real camera video, and zero-transcode SFU truncation. <strong>Verified Remaining Weakness:</strong> While v1.2 cut the BPP ratio vs. SVT-AV1 to <strong>3.97&times;&ndash;5.72&times;</strong> and lifted PSNR to 28.07&ndash;30.35 dB, RV1 still trails mature block-hybrid codecs under our 24-minute 6-clip single-GPU training budget; closing the remaining BD-Rate gap requires multi-GPU Vimeo-90K/BVI-DVC/UVG training [6] and learned multi-reference temporal context.</p>
 
 <h2>References</h2>
 <ol class="refs">

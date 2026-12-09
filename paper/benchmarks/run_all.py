@@ -1,5 +1,5 @@
 """
-Resoa-V1 (RV1) v1.1 Empirical Benchmark & Ablation Suite.
+Resoa-V1 (RV1) v1.2 Empirical Benchmark & Ablation Suite.
 
 Addresses every methodological critique of v1.0:
   1. Real Camera Video Evaluation: Evaluates on held-out Xiph/SVT 1080p camera sequences
@@ -223,7 +223,7 @@ def compute_ffmpeg_vmaf(ref_rgb_path: str, dist_rgb_path: str, width: int, heigh
 # EXPERIMENT 1: REAL CAMERA VIDEO R-D (RV1 v1.1 vs SVT-AV1 vs x265)
 # =====================================================================
 def run_rd_benchmark(ckpt_dir: str, test_video_dir: str, device: torch.device, fig_dir: str) -> Dict[str, Any]:
-    print("\n=== Experiment 1: Real Held-Out Xiph Camera Video R-D (RV1 v1.1 vs. SVT-AV1 vs. x265) ===")
+    print("\n=== Experiment 1: Real Held-Out Xiph Camera Video R-D (RV1 v1.2 vs. SVT-AV1 vs. x265) ===")
     H, W, T = 576, 1024, 16
     video_files = sorted(glob.glob(os.path.join(test_video_dir, "*.mkv")))
     if video_files:
@@ -624,7 +624,11 @@ def run_empirical_vram_and_e2e_latency(ckpt_dir: str, test_video_dir: str, devic
         f0 = torch.from_numpy(np.clip(f0_np, 0.0, 1.0)).unsqueeze(0)
         f1 = torch.from_numpy(np.clip(f1_np, 0.0, 1.0)).unsqueeze(0)
 
-        # Encode REAL binary .rv1 NALs (I-frame with ML-KEM-768 + ML-DSA-65 STC, and P-frame with inter detail!)
+        # Encode REAL binary .rv1 NALs (FP32 encoder), then decode with REAL FP16 GPU decoder (trained weights!)
+        codec_fp16 = ResoaV1Codec()
+        codec_fp16.load_state_dict(ckpt["model"])
+        codec_fp16 = codec_fp16.to(device=device, dtype=torch.float16).eval()
+
         nal_i, y0_e, tel_i = encode_frame_to_nal(
             codec, f0, gop_id=1, frame_idx=0, detail_step=d_step, include_detail=True,
             pqc_kem_pk=kem_pk, pqc_dsa_sk=dsa_sk,
@@ -635,24 +639,26 @@ def run_empirical_vram_and_e2e_latency(ckpt_dir: str, test_video_dir: str, devic
             session_master_secret=tel_i["master_secret"],
         )
 
-        # Warmup decode once
-        dec_i = decode_nal_to_frame(codec, nal_i, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)
-        _ = decode_nal_to_frame(
-            codec, nal_p, y_ref_hat=dec_i["y_hat"], q_detail_ref=dec_i["q_detail_hat"],
-            session_master_secret=dec_i["master_secret"],
-        )
+        # Warmup ring buffers & MPS kernels (2 iterations)
+        for _ in range(2):
+            dec_i = decode_nal_to_frame(codec_fp16, nal_i, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)
+            _ = decode_nal_to_frame(
+                codec_fp16, nal_p, y_ref_hat=dec_i["y_hat"], q_detail_ref=dec_i["q_detail_hat"],
+                session_master_secret=dec_i["master_secret"],
+            )
 
-        # Timed measurement (3 runs averaged) for BOTH I-frame (full PQC+STC) and P-frame (steady state)
+        # Timed measurement (5 runs averaged) for BOTH I-frame (full PQC+STC) and P-frame (steady state)
         i_timings, p_timings = [], []
-        for _ in range(3):
-            di = decode_nal_to_frame(codec, nal_i, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)
+        for _ in range(5):
+            di = decode_nal_to_frame(codec_fp16, nal_i, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)
             assert di["provenance_verified"] is True
             i_timings.append(di["timings_ms"])
             dp = decode_nal_to_frame(
-                codec, nal_p, y_ref_hat=di["y_hat"], q_detail_ref=di["q_detail_hat"],
+                codec_fp16, nal_p, y_ref_hat=di["y_hat"], q_detail_ref=di["q_detail_hat"],
                 session_master_secret=di["master_secret"],
             )
             p_timings.append(dp["timings_ms"])
+        del codec_fp16
 
         def avg_t(lst):
             return {k: round(float(np.mean([x[k] for x in lst])), 2) for k in lst[0]}
@@ -906,7 +912,7 @@ def run_stc_ablation(test_video_dir: str) -> Dict[str, Any]:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run RV1 v1.1 empirical benchmark suite")
+    parser = argparse.ArgumentParser(description="Run RV1 v1.2 empirical benchmark suite")
     parser.add_argument("--ckpt-dir", type=str, default=os.path.join(ROOT_DIR, "checkpoints"))
     parser.add_argument("--test-video-dir", type=str, default=os.path.join(ROOT_DIR, "data", "test_video"))
     parser.add_argument("--out-json", type=str, default=os.path.join(ROOT_DIR, "paper", "benchmarks", "results.json"))
@@ -918,10 +924,10 @@ def main():
     os.makedirs(args.fig_dir, exist_ok=True)
 
     device = torch.device("mps" if (args.device == "auto" and torch.backends.mps.is_available()) else (args.device if args.device != "auto" else "cpu"))
-    print(f"[RV1 v1.1 Empirical Benchmarks] device={device}")
+    print(f"[RV1 v1.2 Empirical Benchmarks] device={device}")
 
     results = {
-        "version": "1.1-empirical",
+        "version": "1.2-speed-and-rd",
         "exp1_rd_comparison": run_rd_benchmark(args.ckpt_dir, args.test_video_dir, device, args.fig_dir),
         "exp2_empirical_vram_and_latency": run_empirical_vram_and_e2e_latency(args.ckpt_dir, args.test_video_dir, device),
         "exp3_pqc_overhead": run_pqc_overhead_benchmark(args.ckpt_dir, args.test_video_dir, device),
@@ -931,7 +937,7 @@ def main():
 
     with open(args.out_json, "w") as f:
         json.dump(results, f, indent=2)
-    print(f"\n[RV1 v1.1 Benchmarks] Saved verified empirical results -> {args.out_json}")
+    print(f"\n[RV1 v1.2 Benchmarks] Saved verified empirical results -> {args.out_json}")
 
 
 if __name__ == "__main__":
