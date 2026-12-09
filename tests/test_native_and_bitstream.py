@@ -13,8 +13,9 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
 from rv1_bitstream import decode_nal_to_frame, encode_frame_to_nal, strip_detail_layer_sfu
-from rv1_core import ResoaV1Codec
+from rv1_core import LiftingDWT2D, ResoaV1Codec, get_gop_reference, ycbcr_to_rgb
 from rv1_native import (
+    inv_dwt_2level_ycbcr_to_rgb_mt,
     mldsa65_keygen,
     mldsa65_sign,
     mldsa65_verify,
@@ -153,6 +154,73 @@ class TestNativeAndBitstream(unittest.TestCase):
             f"[INFO] Full 512x512 NAL={len(nal0):,}B (SFU half-res={len(nal0_half):,}B), "
             f"ML-DSA-65 verified={dec0['provenance_verified']}, wrong-key L1 diff={diff:.4f}"
         )
+
+    def test_cpp_idwt_matches_pytorch_with_out_of_gamut_clamping(self):
+        dwt = LiftingDWT2D()
+        torch.manual_seed(7)
+        pad_h, pad_w, orig_h, orig_w = 256, 384, 240, 360
+        b_hat = torch.randn(1, 12, pad_h // 4, pad_w // 4) * 0.6 + 0.3
+        q_det = torch.randint(-4, 5, (1, 9, pad_h // 2, pad_w // 2), dtype=torch.int32)
+        step = 0.08
+        ll2, lh2, hl2, hh2 = torch.chunk(b_hat, 4, dim=1)
+        ll1 = dwt.inverse(ll2, lh2, hl2, hh2)
+        lh1 = q_det[:, 0:3].float() * step
+        hl1 = q_det[:, 3:6].float() * step
+        hh1 = q_det[:, 6:9].float() * (step * 1.35)
+        ycbcr = dwt.inverse(ll1, lh1, hl1, hh1)
+        rgb_pt = torch.clamp(ycbcr_to_rgb(ycbcr), 0.0, 1.0)[0, :, :orig_h, :orig_w].numpy()
+        half_pt = torch.clamp(ycbcr_to_rgb(ll1), 0.0, 1.0)[0, :, : (orig_h + 1) // 2, : (orig_w + 1) // 2].numpy()
+
+        rgb_cpp, half_cpp = inv_dwt_2level_ycbcr_to_rgb_mt(
+            b_hat[0].numpy(), q_det[0].numpy(), step, pad_h, pad_w, orig_h, orig_w
+        )
+        self.assertLess(float(np.max(np.abs(rgb_pt - rgb_cpp))), 1e-5)
+        self.assertLess(float(np.max(np.abs(half_pt - half_cpp))), 1e-5)
+
+    def test_multiframe_gop_detail_exact_roundtrip_and_no_aliasing(self):
+        """Regression test for disjoint NAL flags and refcount-safe DPB detail buffer pooling."""
+        torch.manual_seed(123)
+        codec = ResoaV1Codec().eval()
+        kem_pk, kem_sk = mlkem768_keygen()
+        y_enc, y_dec, q_enc, q_dec = {}, {}, {}, {}
+        sec_e = sec_d = None
+        base = torch.rand(1, 3, 256, 256)
+        for t in range(8):
+            ridx = get_gop_reference(t, gop_size=32)
+            # Alternate small motion and larger perturbation to exercise intra & inter detail modes
+            frame = torch.clamp(base + (0.01 if t % 2 else 0.12) * torch.randn_like(base), 0.0, 1.0)
+            nal, ye, tel = encode_frame_to_nal(
+                codec,
+                frame,
+                gop_id=3,
+                frame_idx=t,
+                ref_idx=0 if ridx is None else ridx,
+                y_ref_hat=None if ridx is None else y_enc[ridx],
+                q_detail_ref=None if ridx is None else q_enc[ridx],
+                detail_step=0.05,
+                include_detail=True,
+                pqc_kem_pk=kem_pk if t == 0 else None,
+                session_master_secret=None if t == 0 else sec_e,
+            )
+            if t == 0:
+                sec_e = tel["master_secret"]
+            y_enc[t], q_enc[t] = ye, tel["q_detail_hat"]
+
+            dec = decode_nal_to_frame(
+                codec,
+                nal,
+                y_ref_hat=None if ridx is None else y_dec[ridx],
+                q_detail_ref=None if ridx is None else q_dec[ridx],
+                pqc_kem_sk=kem_sk if t == 0 else None,
+                session_master_secret=None if t == 0 else sec_d,
+            )
+            if t == 0:
+                sec_d = dec["master_secret"]
+            y_dec[t], q_dec[t] = dec["y_hat"], dec["q_detail_hat"]
+            np.testing.assert_array_equal(q_enc[t], q_dec[t])
+        # Ensure earlier GOP references were never overwritten in place by subsequent decodes
+        for t in range(8):
+            np.testing.assert_array_equal(q_enc[t], q_dec[t])
 
 
 if __name__ == "__main__":

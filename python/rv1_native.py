@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import sys
 from typing import Tuple
 
 import numpy as np
@@ -58,6 +59,90 @@ _lib.rv1_rans_decode_sparse.argtypes = [
     ctypes.POINTER(ctypes.c_int32),
 ]
 _lib.rv1_rans_decode_sparse.restype = ctypes.c_int32
+
+_lib.rv1_rans_encode_gaussian_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+]
+_lib.rv1_rans_encode_gaussian_mt.restype = ctypes.c_int32
+
+_lib.rv1_rans_decode_gaussian_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_int32),
+]
+_lib.rv1_rans_decode_gaussian_mt.restype = ctypes.c_int32
+
+_lib.rv1_rans_encode_sparse_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+]
+_lib.rv1_rans_encode_sparse_mt.restype = ctypes.c_int32
+
+_lib.rv1_rans_decode_sparse_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.POINTER(ctypes.c_int32),
+]
+_lib.rv1_rans_decode_sparse_mt.restype = ctypes.c_int32
+
+_lib.rv1_rans_decode_checkerboard_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_int32),
+]
+_lib.rv1_rans_decode_checkerboard_mt.restype = ctypes.c_int32
+
+_lib.rv1_stc_extract_h7.argtypes = [
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.POINTER(ctypes.c_uint8),
+]
+_lib.rv1_stc_extract_h7.restype = ctypes.c_int32
+
+_lib.rv1_stc_gather_lsb_fast.argtypes = [
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.c_int32,
+    ctypes.c_uint64,
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint8),
+]
+_lib.rv1_stc_gather_lsb_fast.restype = ctypes.c_int32
+
+_lib.rv1_inv_dwt_2level_ycbcr_to_rgb_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.c_float,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+]
+_lib.rv1_inv_dwt_2level_ycbcr_to_rgb_mt.restype = ctypes.c_int32
 
 _lib.rv1_mlkem768_keygen.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
 _lib.rv1_mlkem768_keygen.restype = ctypes.c_int32
@@ -168,6 +253,217 @@ def rans_decode_sparse(data: bytes, shape: Tuple[int, ...]) -> np.ndarray:
     if rc != 0:
         raise RuntimeError("rv1_rans_decode_sparse failed")
     return out.reshape(shape)
+
+
+def rans_encode_gaussian_mt(symbols: np.ndarray, sigmas: np.ndarray, num_stripes: int = 8) -> bytes:
+    syms = np.ascontiguousarray(symbols.reshape(-1), dtype=np.int32)
+    sigs = np.ascontiguousarray(sigmas.reshape(-1), dtype=np.float32)
+    n = int(syms.size)
+    cap = max(4 * n + 8192, 16384)
+    out = np.empty(cap, dtype=np.uint8)
+    written = _lib.rv1_rans_encode_gaussian_mt(
+        syms.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        sigs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        n,
+        num_stripes,
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        cap,
+    )
+    if written < 0:
+        raise RuntimeError("rv1_rans_encode_gaussian_mt overflow")
+    return out[:written].tobytes()
+
+
+def rans_decode_gaussian_mt(data: bytes, sigmas: np.ndarray) -> np.ndarray:
+    buf = np.frombuffer(data, dtype=np.uint8)
+    sigs = np.ascontiguousarray(sigmas.reshape(-1), dtype=np.float32)
+    n = int(sigs.size)
+    out = np.empty(n, dtype=np.int32)
+    rc = _lib.rv1_rans_decode_gaussian_mt(
+        buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        int(buf.size),
+        sigs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        n,
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_rans_decode_gaussian_mt failed")
+    return out.reshape(sigmas.shape)
+
+
+def rans_encode_sparse_mt(
+    symbols: np.ndarray, num_stripes: int = 8, sign_key: bytes = None, frame_nonce: int = 0
+) -> bytes:
+    syms = np.ascontiguousarray(symbols.reshape(-1), dtype=np.int32)
+    n = int(syms.size)
+    cap = max(4 * n + 16384, 32768)
+    out = np.empty(cap, dtype=np.uint8)
+    written = _lib.rv1_rans_encode_sparse_mt(
+        syms.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        n,
+        num_stripes,
+        sign_key,
+        ctypes.c_uint64(frame_nonce),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        cap,
+    )
+    if written < 0:
+        raise RuntimeError("rv1_rans_encode_sparse_mt overflow")
+    return out[:written].tobytes()
+
+
+def rans_decode_sparse_mt(
+    data: bytes,
+    shape: Tuple[int, ...],
+    sign_key: bytes = None,
+    frame_nonce: int = 0,
+    add_ref: np.ndarray = None,
+    out_buf: np.ndarray = None,
+    reuse_buffers: bool = True,
+) -> np.ndarray:
+    buf = np.frombuffer(data, dtype=np.uint8)
+    n = int(np.prod(shape))
+    if out_buf is not None and out_buf.size == n:
+        out = out_buf.reshape(-1)
+    elif reuse_buffers:
+        # Refcount-safe DPB buffer pool: reuse only slots with ZERO external references/views
+        # (eliminates 75MB/frame page faults while guaranteeing zero GOP reference aliasing).
+        slots = _REUSABLE_DETAIL_CACHE.get(n)
+        if slots is None:
+            slots = []
+            _REUSABLE_DETAIL_CACHE[n] = slots
+        out = None
+        ref_addr = add_ref.ctypes.data if add_ref is not None else 0
+        for idx in range(len(slots)):
+            if sys.getrefcount(slots[idx]) == 2 and slots[idx].ctypes.data != ref_addr:
+                out = slots[idx]
+                break
+        if out is None:
+            out = np.empty(n, dtype=np.int32)
+            if len(slots) < 8:
+                slots.append(out)
+    else:
+        out = np.empty(n, dtype=np.int32)
+    ref_ptr = None
+    if add_ref is not None:
+        ref_c = np.ascontiguousarray(add_ref.reshape(-1), dtype=np.int32)
+        ref_ptr = ref_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+    rc = _lib.rv1_rans_decode_sparse_mt(
+        buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        int(buf.size),
+        n,
+        sign_key,
+        ctypes.c_uint64(frame_nonce),
+        ref_ptr,
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_rans_decode_sparse_mt failed")
+    return out.reshape(shape)
+
+
+def rans_decode_checkerboard_mt(
+    data: bytes, sigma_chw: np.ndarray, parity: int, out_chw: np.ndarray
+) -> None:
+    buf = np.frombuffer(data, dtype=np.uint8)
+    sigs = np.ascontiguousarray(sigma_chw, dtype=np.float32)
+    C, H, W = sigs.shape
+    rc = _lib.rv1_rans_decode_checkerboard_mt(
+        buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        int(buf.size),
+        sigs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        int(C),
+        int(H),
+        int(W),
+        int(parity),
+        out_chw.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_rans_decode_checkerboard_mt failed")
+
+
+def stc_extract_h7_native(stego_bits: np.ndarray, num_msg_bits: int, w: int, h_cols: Tuple[int, ...]) -> np.ndarray:
+    sb = np.ascontiguousarray(stego_bits, dtype=np.uint8)
+    cols = np.array(h_cols, dtype=np.uint32)
+    out = np.empty(num_msg_bits, dtype=np.uint8)
+    _lib.rv1_stc_extract_h7(
+        sb.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        int(num_msg_bits),
+        int(w),
+        cols.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+    )
+    return out
+
+
+def stc_gather_lsb_native(coeffs_flat: np.ndarray, seed: int, use_n: int) -> np.ndarray:
+    cf = np.ascontiguousarray(coeffs_flat, dtype=np.int32)
+    out = np.empty(use_n, dtype=np.uint8)
+    rc = _lib.rv1_stc_gather_lsb_fast(
+        cf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        int(cf.size),
+        ctypes.c_uint64(seed),
+        int(use_n),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_stc_gather_lsb_fast failed")
+    return out
+
+
+_REUSABLE_RGB_CACHE: dict = {}
+_REUSABLE_DETAIL_CACHE: dict = {}
+
+
+def inv_dwt_2level_ycbcr_to_rgb_mt(
+    b_hat_12: np.ndarray,
+    q_detail_9: np.ndarray,
+    detail_step: float,
+    pad_h: int,
+    pad_w: int,
+    orig_h: int,
+    orig_w: int,
+    reuse_buffers: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    b_c = np.ascontiguousarray(b_hat_12, dtype=np.float32)
+    q_ptr = None
+    if q_detail_9 is not None:
+        q_c = np.ascontiguousarray(q_detail_9, dtype=np.int32)
+        q_ptr = q_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+    key = (orig_h, orig_w)
+    if reuse_buffers:
+        slots = _REUSABLE_RGB_CACHE.get(key)
+        if slots is None:
+            slots = []
+            _REUSABLE_RGB_CACHE[key] = slots
+        out_rgb = None
+        out_half = None
+        for idx in range(len(slots)):
+            if sys.getrefcount(slots[idx][0]) == 2 and sys.getrefcount(slots[idx][1]) == 2:
+                out_rgb, out_half = slots[idx]
+                break
+        if out_rgb is None:
+            out_rgb = np.empty((3, orig_h, orig_w), dtype=np.float32)
+            out_half = np.empty((3, (orig_h + 1) // 2, (orig_w + 1) // 2), dtype=np.float32)
+            if len(slots) < 8:
+                slots.append((out_rgb, out_half))
+    else:
+        out_rgb = np.empty((3, orig_h, orig_w), dtype=np.float32)
+        out_half = np.empty((3, (orig_h + 1) // 2, (orig_w + 1) // 2), dtype=np.float32)
+    rc = _lib.rv1_inv_dwt_2level_ycbcr_to_rgb_mt(
+        b_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        q_ptr,
+        ctypes.c_float(detail_step),
+        int(pad_h),
+        int(pad_w),
+        int(orig_h),
+        int(orig_w),
+        out_rgb.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        out_half.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_inv_dwt_2level_ycbcr_to_rgb_mt failed")
+    return out_rgb, out_half
 
 
 # --- NIST FIPS-203 ML-KEM-768 ---

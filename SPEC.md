@@ -1,4 +1,4 @@
-# Resoa-V1 (RV1) Bitstream & Architecture Specification (v1.0)
+# Resoa-V1 (RV1) Bitstream & Architecture Specification (v1.2)
 
 ## 1. Scope and Design Objectives
 
@@ -42,7 +42,7 @@ Applying horizontal then vertical lifting produces Level-1 subbands $(LL_1, LH_1
   \tilde{y}_t = \hat{\alpha}_t \odot \mathcal{W}(\hat{y}_{\text{ref}}, \hat{m}_t), \qquad r_t = y_t - \tilde{y}_t
   $$
   where $\mathcal{W}$ is bilinear `grid_sample` warping with border padding and $\hat{\alpha}_t \in [0, 1]^{192 \times H_p/32 \times W_p/32}$ is a disocclusion confidence gate.
-- **Hyperprior & 2-Pass Checkerboard Entropy Model:**
+- **Hyperprior & 2-Pass Depthwise-Separable Checkerboard Entropy Model:**
   $$
   z_t = h_a(|r_t|), \quad \hat{z}_t = \lfloor z_t \rceil, \quad \Phi_t = h_s(\hat{z}_t)
   $$
@@ -57,6 +57,7 @@ For full-resolution reconstruction, Level-1 subbands $(LH_1, HL_1, HH_1)$ are sc
 $$
 w_i = \frac{\text{coeff}_i}{\Delta_1}, \qquad \hat{w}_i = \begin{cases} 0 & |w_i| < \theta_{\text{dz}} \\ \lfloor w_i \rceil & \text{otherwise} \end{cases}
 $$
+On P-frames, RV1 automatically selects the lowest-sparsity Level-1 residual representation among three modes without adding motion side-information bits: **intra** (`FLAG_DETAIL_INTER = 0`), **static inter** (`FLAG_DETAIL_INTER = 1`, $\hat{w}_t - \hat{w}_{\text{ref}}$), or **flow-warped inter** (`FLAG_DETAIL_INTER | FLAG_DETAIL_FLOW_WARP`, warping $\hat{w}_{\text{ref}}$ with the $16\times$-upsampled decoded latent flow $\hat{m}_t$).
 Before lossless rANS coding of $\hat{w}$, **Wet-Paper Syndrome-Trellis Coding** (height $h=7$, rate $1/w$) embeds message $\mathbf{m} \in \{0, 1\}^M$ (carrying an ML-DSA-65 signature or signature shard) into the LSB vector $\mathbf{c} = (|\hat{w}| \bmod 2)$ of `LH1, HL1` permuted by $K_{\text{steg}}$:
 - **Wet coefficients** ($|\hat{w}_i| = 0$ or $3\times 3$ local variance $\sigma^2_i < \tau$) receive $\rho_i = +\infty$.
 - **Dry coefficients** receive exact MSE-optimal flip cost $\rho_i = (1 - 2|w_i - \hat{w}_i|) + \epsilon_0$.
@@ -81,9 +82,10 @@ All multi-byte integers are little-endian unless explicitly noted (Magic is big-
 +-----------------------------------------------------------------------+
 | RV1 NAL Unit Header (22 Bytes — Unencrypted for SFU Routing & Crop)   |
 |  [0..3]   Magic          : 0x52 0x56 0x31 0x00 ("RV1\0")              |
-|  [4]      Version/Flags  : bits[7:4]=version(1), bit0=PQC_HDR,        |
+|  [4]      Version/Flags  : bits[7:6]=version(1), bit0=PQC_HDR,        |
 |                            bit1=HAS_MOTION, bit2=HAS_DETAIL,          |
-|                            bit3=HAS_STC                               |
+|                            bit3=HAS_STC, bit4=DETAIL_INTER,           |
+|                            bit5=DETAIL_FLOW_WARP                      |
 |  [5]      FrameType      : 0=INTRA, 1=ANCHOR_P, 2=INTER_P             |
 |  [6..7]   GOP_ID         : uint16                                     |
 |  [8..9]   Frame_Idx      : uint16 (frame index within GOP, 0..31)     |
@@ -115,12 +117,12 @@ All multi-byte integers are little-endian unless explicitly noted (Magic is big-
 
 ### Zero-Transcode SFU Truncation Rule
 To downgrade an 8K RV1 packet to 4K (or 4K to 1080p) at a Selective Forwarding Unit without entropy decoding or GPU compute:
-1. Clear `Flags.HAS_DETAIL` (bit 2) and `Flags.HAS_STC` (bit 3).
+1. Clear `Flags.HAS_DETAIL` (bit 2), `Flags.HAS_STC` (bit 3), `Flags.DETAIL_INTER` (bit 4), and `Flags.DETAIL_FLOW_WARP` (bit 5), preserving the 2-bit version field in `bits[7:6]`.
 2. Set `Len_Detail_L1 = 0`.
 3. Truncate the final `Len_Detail_L1` bytes (Segment 3).
 
 ---
 
-## 4. Entropy Coding Format (32-bit rANS)
+## 4. Entropy Coding Format (8-Stripe Multi-Threaded 14-bit Active-Support rANS)
 
-RV1 uses a 32-bit state rANS coder (`RANS_L = 1 << 16`, precision `SCALE_BITS = 12`, total frequency `M = 4096`) with 64 logarithmically spaced discrete zero-mean Gaussian CDF tables $\sigma_k \in [0.11, 40.0]$ over symbol alphabet `[-255, +255]` (`A = 511`) plus escape coding for out-of-range magnitudes. Every probability bucket has minimum frequency `freq >= 1`, guaranteeing lossless invertibility across all valid quantized symbols.
+RV1 v1.2 uses an 8-stripe multi-threaded 32-bit state rANS coder (`RANS_L = 1 << 16`, precision `SCALE_BITS = 14`, total frequency `M = 16384`) with 64 logarithmically spaced discrete zero-mean Gaussian CDF tables $\sigma_k \in [0.11, 40.0]$. Each scale table restricts active support dynamically to $[-\lceil 6\sigma_k \rceil, +\lceil 6\sigma_k \rceil]$ (capped at `[-255, +255]`) plus escape coding for out-of-range magnitudes, eliminating probability-floor waste on zero symbols while guaranteeing lossless invertibility across all quantized symbols. Level-1 detail streams use 8-stripe sparse zero-run rANS with fused C++ sign masking and reference residual addition.

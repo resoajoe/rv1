@@ -1,4 +1,4 @@
-"""Generate v1.1 publication figures strictly from measured empirical results.json."""
+"""Generate v1.2 publication figures strictly from measured empirical results.json."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def main():
     rd = data["exp1_rd_comparison"]
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.2))
     for label, key, marker, color in [
-        ("Resoa-V1 v1.1 (.rv1 + PQC + STC)", "rv1", "o", "#0066CC"),
+        ("Resoa-V1 v1.2 (.rv1 + PQC + STC)", "rv1", "o", "#0066CC"),
         ("SVT-AV1 v4.3.0 (preset 6, 10-bit)", "svt_av1", "s", "#D95F02"),
         ("x265 / HEVC (medium, 10-bit)", "x265", "^", "#1B9E77"),
         ("VP9 (libvpx-vp9, cpu-used 4)", "vp9", "D", "#7570B3"),
@@ -92,30 +92,46 @@ def main():
         tag = f"{val:.0f} MB\n({r['empirical_vram_ratio']}x)" if r["empirical_vram_ratio"] else f"{val:.0f} MB"
         ax1.text(rect.get_x() + rect.get_width() / 2, val * 1.15, tag, ha="center", va="bottom", fontsize=7.5)
 
-    # Right panel: True end-to-end P-frame decode breakdown from real .rv1 NALs!
-    elabels = [r["resolution"] for r in erows]
+    # Right panel: True end-to-end I-frame & P-frame wall-clock decode latency from real .rv1 NALs!
+    # Note: Detail rANS + STC execute asynchronously in parallel with GPU base decode + synthesis,
+    # so we plot exact measured critical-path wall-clock time alongside non-overlapped iDWT time.
+    elabels = []
+    totals = []
+    base_and_overlap = []
+    idwt_parts = []
+    fps_tags = []
+    for r in erows:
+        for ftype, tkey in [("I-frame\n(KEM+STC)", "iframe_decode_ms"), ("P-frame\n(steady)", "pframe_decode_ms")]:
+            td = r[tkey]
+            tot = td["total_end_to_end_ms"]
+            idwt = td["inverse_dwt_and_color_ms"]
+            elabels.append(f"{r['resolution']}\n{ftype}")
+            totals.append(tot)
+            idwt_parts.append(idwt)
+            base_and_overlap.append(max(tot - idwt, 0.0))
+            fps_tags.append(f"{tot:.1f} ms\n({1000.0 / max(tot, 1e-3):.1f} fps)")
+
     ex = np.arange(len(elabels))
-    s_rans_b = [r["pframe_decode_ms"]["rans_and_context_base_ms"] for r in erows]
-    s_synth = [r["pframe_decode_ms"]["neural_synthesis_ms"] for r in erows]
-    s_rans_d = [r["pframe_decode_ms"]["rans_detail_ms"] for r in erows]
-    s_idwt = [r["pframe_decode_ms"]["inverse_dwt_and_color_ms"] for r in erows]
-
-    bot = np.zeros(len(elabels))
-    for vals, lbl, col in [
-        (s_rans_b, "rANS + Checkerboard Context", "#DD8452"),
-        (s_synth, "Neural Synthesis (123.7k params)", "#0066CC"),
-        (s_rans_d, "Sparse Detail rANS (CPU)", "#8172B2"),
-        (s_idwt, "2-Level Inverse DWT + Color", "#55A868"),
-    ]:
-        ax2.bar(ex, vals, 0.48, bottom=bot, label=lbl, color=col)
-        bot = bot + np.array(vals)
-
-    ax2.axhline(33.33, color="#C44E52", linestyle="--", linewidth=1.3, label="30 fps budget (33.3 ms)")
+    ax2.bar(ex, base_and_overlap, 0.52, label="Base rANS + Context + Synth\n(overlapped w/ Detail rANS & STC)", color="#0066CC")
+    ax2.bar(ex, idwt_parts, 0.52, bottom=base_and_overlap, label="8-Thread C++ 2-Level iDWT + Color", color="#55A868")
+    ax2.axhline(33.33, color="#C44E52", linestyle="--", linewidth=1.4, label="30 fps real-time budget (33.3 ms)")
+    for xi, tot, tag in zip(ex, totals, fps_tags):
+        ax2.text(
+            xi,
+            tot + 0.7,
+            tag,
+            ha="center",
+            va="bottom",
+            fontsize=7.5,
+            fontweight="bold",
+            bbox=dict(facecolor="white", edgecolor="none", alpha=0.82, pad=1.0),
+        )
+    ax2.set_ylim(0, max(max(totals) * 1.32, 42.0))
     ax2.set_xticks(ex)
-    ax2.set_xticklabels(elabels)
+    ax2.set_xticklabels(elabels, fontsize=8)
     ax2.set_ylabel("Full End-to-End .rv1 Decode Latency (ms/frame)")
-    ax2.set_title("Real .rv1 P-Frame Decode Breakdown (Trained Weights)")
-    ax2.legend(loc="upper left", fontsize=7.5)
+    ax2.set_title("Real .rv1 End-to-End Decode (FP16 MPS + C++ MT)")
+    ax2.legend(loc="upper left", fontsize=7.2)
 
     fig.tight_layout()
     fig.savefig(os.path.join(FIG_DIR, "fig2_vram_latency.png"), bbox_inches="tight")
@@ -154,7 +170,7 @@ def main():
         fig, axes = plt.subplots(1, 3, figsize=(11.5, 3.4))
         for ax, pth, ttl in [
             (axes[0], p_orig, "Real Xiph Camera Frame"),
-            (axes[1], p_auth, "RV1 v1.1 Authorized Decode\n(ML-KEM-768 + ML-DSA-65 Verified)"),
+            (axes[1], p_auth, "RV1 v1.2 Authorized Decode\n(ML-KEM-768 + ML-DSA-65 Verified)"),
             (axes[2], p_wrong, f"RV1 Wrong-Key Decode (0 Errors)\nPSNR={sec['wrong_key_psnr_db']} dB, MS-SSIM={sec['wrong_key_ms_ssim']}"),
         ]:
             ax.imshow(Image.open(pth))
@@ -164,7 +180,7 @@ def main():
         fig.savefig(os.path.join(FIG_DIR, "fig5_pqc_visual.png"), bbox_inches="tight")
         plt.close(fig)
 
-    print(f"[RV1 v1.1 Figures] Generated empirical figures in {FIG_DIR}")
+    print(f"[RV1 v1.2 Figures] Generated empirical figures in {FIG_DIR}")
 
 
 if __name__ == "__main__":
