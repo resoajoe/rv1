@@ -2,7 +2,7 @@
  * Resoa-V1 (RV1) WebGPU Real-Time Browser Decoder Pipeline
  *
  * Executes:
- *   1. Synthesis Decoder (108,816 params): in_proj -> 3x (DepthwiseResBlock + Pointwise + PixelShuffle2x)
+ *   1. Synthesis Decoder (68,752 params / 137.5 KB FP16): in_proj -> 2x (DepthwiseResBlock + Pointwise + PixelShuffle2x) -> out_proj
  *   2. Exact 2-Level Separable Inverse LeGall 5/3 Lifting DWT (vertical -> horizontal)
  *   3. BT.709 YCbCr -> RGBA8 display conversion
  */

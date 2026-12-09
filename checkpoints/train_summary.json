@@ -1,38 +1,50 @@
 [
   {
     "name": "q0_low",
-    "lambda": 0.004,
-    "final_loss": 0.5114234276115894,
-    "final_base_bpp": 0.1306620835016171,
-    "final_ll1_psnr_db": 28.713765353909192,
-    "train_seconds": 319.717616917,
-    "detail_step": 0.16
+    "lambda": 0.0022,
+    "final_loss": 0.3640999482013285,
+    "final_base_bpp": 0.16439528921619065,
+    "final_i_base_bpp": 0.17759139742702246,
+    "final_p_base_bpp": 0.1610962621634826,
+    "final_full_base_psnr_db": 30.60711364897746,
+    "final_ll1_psnr_db": 29.622724785240873,
+    "train_seconds": 109.931947208,
+    "detail_step": 0.19
   },
   {
     "name": "q1_medlow",
-    "lambda": 0.014,
-    "final_loss": 1.426450898249944,
-    "final_base_bpp": 0.18665521827836828,
-    "final_ll1_psnr_db": 29.15456185433094,
-    "train_seconds": 283.793497166,
-    "detail_step": 0.1
+    "lambda": 0.0075,
+    "final_loss": 0.632709420286119,
+    "final_base_bpp": 0.20238522719591856,
+    "final_i_base_bpp": 0.22699182853102684,
+    "final_p_base_bpp": 0.1962335768621415,
+    "final_full_base_psnr_db": 32.84670859288129,
+    "final_ll1_psnr_db": 31.652284331872835,
+    "train_seconds": 110.16963237499999,
+    "detail_step": 0.125
   },
   {
     "name": "q2_medhigh",
-    "lambda": 0.042,
-    "final_loss": 3.126761813958486,
-    "final_base_bpp": 0.22433304376900196,
-    "final_ll1_psnr_db": 30.24732394094168,
-    "train_seconds": 725.9077727910001,
-    "detail_step": 0.065
+    "lambda": 0.028,
+    "final_loss": 1.6753079649060965,
+    "final_base_bpp": 0.27268075039610273,
+    "final_i_base_bpp": 0.3075385154224932,
+    "final_p_base_bpp": 0.26396630913950503,
+    "final_full_base_psnr_db": 33.59650989737221,
+    "final_ll1_psnr_db": 32.17314962936108,
+    "train_seconds": 110.804751625,
+    "detail_step": 0.08
   },
   {
     "name": "q3_high",
     "lambda": 0.12,
-    "final_loss": 8.005959848562876,
-    "final_base_bpp": 0.26955169513821603,
-    "final_ll1_psnr_db": 30.484507814396554,
-    "train_seconds": 113.119067417,
-    "detail_step": 0.042
+    "final_loss": 4.9800039529800415,
+    "final_base_bpp": 0.346056001726538,
+    "final_i_base_bpp": 0.387234206777066,
+    "final_p_base_bpp": 0.33576145046390593,
+    "final_full_base_psnr_db": 34.88097580148763,
+    "final_ll1_psnr_db": 33.32063315903992,
+    "train_seconds": 109.86244479199996,
+    "detail_step": 0.05
   }
 ]
