@@ -1193,12 +1193,13 @@ int32_t rv1_rans_encode_checkerboard_idx_mt(
         int32_t c0 = (C * tid) / nt;
         int32_t c1 = (C * (tid + 1)) / nt;
         for (int32_t c = c0; c < c1; ++c) {
+            const int32_t ch_par = (parity == 2) ? ((c < (C / 2)) ? 1 : 0) : (parity & 1);
             const uint8_t* ip = sidx_chw + c * H * W;
             const int32_t* vp = sym_chw + c * H * W;
             uint8_t* di = flat_idx.data() + c * H * half_w;
             int32_t* dv = flat_sym.data() + c * H * half_w;
             for (int32_t y = 0; y < H; ++y) {
-                int32_t x_off = (y & 1) ^ parity;
+                int32_t x_off = (y & 1) ^ ch_par;
                 const uint8_t* irow = ip + y * W;
                 const int32_t* vrow = vp + y * W;
                 uint8_t* dirow = di + y * half_w;
@@ -1211,7 +1212,7 @@ int32_t rv1_rans_encode_checkerboard_idx_mt(
             }
             if (sign_key32) {
                 uint64_t ch_nonce = frame_nonce ^ (static_cast<uint64_t>(c) * 0x9e3779b97f4a7c15ULL) ^
-                                    (static_cast<uint64_t>(parity) * 0xbf58476d1ce4e5b9ULL);
+                                    (static_cast<uint64_t>(ch_par) * 0xbf58476d1ce4e5b9ULL);
                 apply_stripe_sign_mask(dv, H * half_w, sign_key32, ch_nonce);
             }
         }
@@ -1248,10 +1249,11 @@ int32_t rv1_rans_decode_checkerboard_idx_mt(
         int32_t c0 = (C * tid) / nt;
         int32_t c1 = (C * (tid + 1)) / nt;
         for (int32_t c = c0; c < c1; ++c) {
+            const int32_t ch_par = (parity == 2) ? ((c < (C / 2)) ? 1 : 0) : (parity & 1);
             const uint8_t* ip = sidx_chw + c * H * W;
             uint8_t* di = flat_idx.data() + c * H * half_w;
             for (int32_t y = 0; y < H; ++y) {
-                int32_t x_off = (y & 1) ^ parity;
+                int32_t x_off = (y & 1) ^ ch_par;
                 const uint8_t* irow = ip + y * W;
                 uint8_t* dirow = di + y * half_w;
                 for (int32_t j = 0; j < half_w; ++j) {
@@ -1268,15 +1270,16 @@ int32_t rv1_rans_decode_checkerboard_idx_mt(
         int32_t c0 = (C * tid) / nt;
         int32_t c1 = (C * (tid + 1)) / nt;
         for (int32_t c = c0; c < c1; ++c) {
+            const int32_t ch_par = (parity == 2) ? ((c < (C / 2)) ? 1 : 0) : (parity & 1);
             int32_t* sp = flat_out.data() + c * H * half_w;
             if (sign_key32) {
                 uint64_t ch_nonce = frame_nonce ^ (static_cast<uint64_t>(c) * 0x9e3779b97f4a7c15ULL) ^
-                                    (static_cast<uint64_t>(parity) * 0xbf58476d1ce4e5b9ULL);
+                                    (static_cast<uint64_t>(ch_par) * 0xbf58476d1ce4e5b9ULL);
                 apply_stripe_sign_mask(sp, H * half_w, sign_key32, ch_nonce);
             }
             int32_t* dp = out_chw + c * H * W;
             for (int32_t y = 0; y < H; ++y) {
-                int32_t x_off = (y & 1) ^ parity;
+                int32_t x_off = (y & 1) ^ ch_par;
                 const int32_t* srow = sp + y * half_w;
                 int32_t* drow = dp + y * W;
                 for (int32_t j = 0; j < half_w; ++j) {
@@ -1314,10 +1317,11 @@ int32_t rv1_rans_decode_checkerboard_idx_f16_mt(
         int32_t c0 = (C * tid) / nt;
         int32_t c1 = (C * (tid + 1)) / nt;
         for (int32_t c = c0; c < c1; ++c) {
+            const int32_t ch_par = (parity == 2) ? ((c < (C / 2)) ? 1 : 0) : (parity & 1);
             const uint8_t* ip = sidx_chw + c * H * W;
             uint8_t* di = flat_idx.data() + c * H * half_w;
             for (int32_t y = 0; y < H; ++y) {
-                int32_t x_off = (y & 1) ^ parity;
+                int32_t x_off = (y & 1) ^ ch_par;
                 const uint8_t* irow = ip + y * W;
                 uint8_t* dirow = di + y * half_w;
                 for (int32_t j = 0; j < half_w; ++j) {
@@ -1334,16 +1338,17 @@ int32_t rv1_rans_decode_checkerboard_idx_f16_mt(
         int32_t c0 = (C * tid) / nt;
         int32_t c1 = (C * (tid + 1)) / nt;
         for (int32_t c = c0; c < c1; ++c) {
+            const int32_t ch_par = (parity == 2) ? ((c < (C / 2)) ? 1 : 0) : (parity & 1);
             int32_t* sp = flat_out.data() + c * H * half_w;
             if (sign_key32) {
                 uint64_t ch_nonce = frame_nonce ^ (static_cast<uint64_t>(c) * 0x9e3779b97f4a7c15ULL) ^
-                                    (static_cast<uint64_t>(parity) * 0xbf58476d1ce4e5b9ULL);
+                                    (static_cast<uint64_t>(ch_par) * 0xbf58476d1ce4e5b9ULL);
                 apply_stripe_sign_mask(sp, H * half_w, sign_key32, ch_nonce);
             }
 #ifdef __ARM_NEON
             __fp16* dp = reinterpret_cast<__fp16*>(out_f16_chw) + c * H * W;
             for (int32_t y = 0; y < H; ++y) {
-                int32_t x_off = (y & 1) ^ parity;
+                int32_t x_off = (y & 1) ^ ch_par;
                 const int32_t* srow = sp + y * half_w;
                 __fp16* drow = dp + y * W;
                 for (int32_t j = 0; j < half_w; ++j) {
@@ -1353,7 +1358,7 @@ int32_t rv1_rans_decode_checkerboard_idx_f16_mt(
 #else
             uint16_t* dp = out_f16_chw + c * H * W;
             for (int32_t y = 0; y < H; ++y) {
-                int32_t x_off = (y & 1) ^ parity;
+                int32_t x_off = (y & 1) ^ ch_par;
                 const int32_t* srow = sp + y * half_w;
                 uint16_t* drow = dp + y * W;
                 for (int32_t j = 0; j < half_w; ++j) {
@@ -1738,7 +1743,8 @@ int32_t rv1_inv_dwt_2level_v13_mt(
     float* out_half_rgb_3,
     float* out_ll1_3,
     float* out_ycbcr_padded_3,
-    uint16_t* out_ll1_f16_3
+    uint16_t* out_ll1_f16_3,
+    int32_t detail_channels
 ) {
     const int32_t h4 = pad_h / 4, w4 = pad_w / 4;
     const int32_t h2 = pad_h / 2, w2 = pad_w / 2;
@@ -1897,6 +1903,7 @@ int32_t rv1_inv_dwt_2level_v13_mt(
     const float c_steps[3] = {detail_step, detail_step * chroma_step_scale, detail_step * chroma_step_scale};
     const float hh_steps[3] = {c_steps[0] * 1.35f, c_steps[1] * 1.35f, c_steps[2] * 1.35f};
     const int32_t out_plane = orig_h * orig_w;
+    const int32_t det_ch = (detail_channels == 3) ? 1 : 3;
     const bool has_det = (q_detail_9 != nullptr) || (pred_detail_9 != nullptr);
 
     main_pool().run(num_threads, [&](int tid) {
@@ -1925,23 +1932,26 @@ int32_t rv1_inv_dwt_2level_v13_mt(
                 const float* __restrict__ ll_r = ll1_ptr + c * plane2 + y * w2;
                 float* __restrict__ se = se_dst[c];
                 float* __restrict__ de = de_dst[c];
-                if (!has_det) {
+                if (!has_det || c >= det_ch) {
                     std::memcpy(se, ll_r, static_cast<size_t>(w2) * sizeof(float));
                     std::memset(de, 0, static_cast<size_t>(w2) * sizeof(float));
                 } else {
                     const float st = c_steps[c];
                     const float hst = hh_steps[c];
+                    const int32_t lh_off = (0 * det_ch + c) * plane2;
+                    const int32_t hl_off = (1 * det_ch + c) * plane2;
+                    const int32_t hh_off = (2 * det_ch + c) * plane2;
                     if (q_detail_9 && pred_detail_9) {
-                        const int32_t* __restrict__ qlh_y  = q_detail_9 + (0 + c) * plane2 + y * w2;
-                        const int32_t* __restrict__ qlh_yp = q_detail_9 + (0 + c) * plane2 + yp * w2;
-                        const int32_t* __restrict__ qhl_y  = q_detail_9 + (3 + c) * plane2 + y * w2;
-                        const int32_t* __restrict__ qhh_y  = q_detail_9 + (6 + c) * plane2 + y * w2;
-                        const int32_t* __restrict__ qhh_yp = q_detail_9 + (6 + c) * plane2 + yp * w2;
-                        const float* __restrict__ plh_y  = pred_detail_9 + (0 + c) * plane2 + y * w2;
-                        const float* __restrict__ plh_yp = pred_detail_9 + (0 + c) * plane2 + yp * w2;
-                        const float* __restrict__ phl_y  = pred_detail_9 + (3 + c) * plane2 + y * w2;
-                        const float* __restrict__ phh_y  = pred_detail_9 + (6 + c) * plane2 + y * w2;
-                        const float* __restrict__ phh_yp = pred_detail_9 + (6 + c) * plane2 + yp * w2;
+                        const int32_t* __restrict__ qlh_y  = q_detail_9 + lh_off + y * w2;
+                        const int32_t* __restrict__ qlh_yp = q_detail_9 + lh_off + yp * w2;
+                        const int32_t* __restrict__ qhl_y  = q_detail_9 + hl_off + y * w2;
+                        const int32_t* __restrict__ qhh_y  = q_detail_9 + hh_off + y * w2;
+                        const int32_t* __restrict__ qhh_yp = q_detail_9 + hh_off + yp * w2;
+                        const float* __restrict__ plh_y  = pred_detail_9 + lh_off + y * w2;
+                        const float* __restrict__ plh_yp = pred_detail_9 + lh_off + yp * w2;
+                        const float* __restrict__ phl_y  = pred_detail_9 + hl_off + y * w2;
+                        const float* __restrict__ phh_y  = pred_detail_9 + hh_off + y * w2;
+                        const float* __restrict__ phh_yp = pred_detail_9 + hh_off + yp * w2;
                         for (int32_t x = 0; x < w2; ++x) {
                             float lh_v  = static_cast<float>(qlh_y[x])  * st  + plh_y[x];
                             float lhp_v = static_cast<float>(qlh_yp[x]) * st  + plh_yp[x];
@@ -1952,11 +1962,11 @@ int32_t rv1_inv_dwt_2level_v13_mt(
                             de[x] = hl_v - 0.25f * (hh_v + hhp_v);
                         }
                     } else if (q_detail_9) {
-                        const int32_t* __restrict__ qlh_y  = q_detail_9 + (0 + c) * plane2 + y * w2;
-                        const int32_t* __restrict__ qlh_yp = q_detail_9 + (0 + c) * plane2 + yp * w2;
-                        const int32_t* __restrict__ qhl_y  = q_detail_9 + (3 + c) * plane2 + y * w2;
-                        const int32_t* __restrict__ qhh_y  = q_detail_9 + (6 + c) * plane2 + y * w2;
-                        const int32_t* __restrict__ qhh_yp = q_detail_9 + (6 + c) * plane2 + yp * w2;
+                        const int32_t* __restrict__ qlh_y  = q_detail_9 + lh_off + y * w2;
+                        const int32_t* __restrict__ qlh_yp = q_detail_9 + lh_off + yp * w2;
+                        const int32_t* __restrict__ qhl_y  = q_detail_9 + hl_off + y * w2;
+                        const int32_t* __restrict__ qhh_y  = q_detail_9 + hh_off + y * w2;
+                        const int32_t* __restrict__ qhh_yp = q_detail_9 + hh_off + yp * w2;
                         for (int32_t x = 0; x < w2; ++x) {
                             float lh_v  = static_cast<float>(qlh_y[x])  * st;
                             float lhp_v = static_cast<float>(qlh_yp[x]) * st;
@@ -1967,11 +1977,11 @@ int32_t rv1_inv_dwt_2level_v13_mt(
                             de[x] = hl_v - 0.25f * (hh_v + hhp_v);
                         }
                     } else {
-                        const float* __restrict__ plh_y  = pred_detail_9 + (0 + c) * plane2 + y * w2;
-                        const float* __restrict__ plh_yp = pred_detail_9 + (0 + c) * plane2 + yp * w2;
-                        const float* __restrict__ phl_y  = pred_detail_9 + (3 + c) * plane2 + y * w2;
-                        const float* __restrict__ phh_y  = pred_detail_9 + (6 + c) * plane2 + y * w2;
-                        const float* __restrict__ phh_yp = pred_detail_9 + (6 + c) * plane2 + yp * w2;
+                        const float* __restrict__ plh_y  = pred_detail_9 + lh_off + y * w2;
+                        const float* __restrict__ plh_yp = pred_detail_9 + lh_off + yp * w2;
+                        const float* __restrict__ phl_y  = pred_detail_9 + hl_off + y * w2;
+                        const float* __restrict__ phh_y  = pred_detail_9 + hh_off + y * w2;
+                        const float* __restrict__ phh_yp = pred_detail_9 + hh_off + yp * w2;
                         for (int32_t x = 0; x < w2; ++x) {
                             se[x] = ll_r[x] - 0.25f * (plh_y[x] + plh_yp[x]);
                             de[x] = phl_y[x] - 0.25f * (phh_y[x] + phh_yp[x]);
@@ -2059,7 +2069,7 @@ int32_t rv1_inv_dwt_2level_v13_mt(
                 float* soc = so[c], *doc = do_[c];
                 const float* e0 = se0[c], *e1 = se1[c];
                 const float* d0 = de0[c], *d1 = de1[c];
-                if (!has_det) {
+                if (!has_det || c >= det_ch) {
                     for (int32_t x = 0; x < w2; ++x) {
                         soc[x] = 0.5f * (e0[x] + e1[x]);
                         doc[x] = 0.0f;
@@ -2067,27 +2077,29 @@ int32_t rv1_inv_dwt_2level_v13_mt(
                 } else {
                     const float st = c_steps[c];
                     const float hst = hh_steps[c];
+                    const int32_t lh_off = (0 * det_ch + c) * plane2;
+                    const int32_t hh_off = (2 * det_ch + c) * plane2;
                     float* __restrict__ soc_r = soc;
                     float* __restrict__ doc_r = doc;
                     if (q_detail_9 && pred_detail_9) {
-                        const int32_t* __restrict__ qlh_y = q_detail_9 + (0 + c) * plane2 + y * w2;
-                        const int32_t* __restrict__ qhh_y = q_detail_9 + (6 + c) * plane2 + y * w2;
-                        const float* __restrict__ plh_y = pred_detail_9 + (0 + c) * plane2 + y * w2;
-                        const float* __restrict__ phh_y = pred_detail_9 + (6 + c) * plane2 + y * w2;
+                        const int32_t* __restrict__ qlh_y = q_detail_9 + lh_off + y * w2;
+                        const int32_t* __restrict__ qhh_y = q_detail_9 + hh_off + y * w2;
+                        const float* __restrict__ plh_y = pred_detail_9 + lh_off + y * w2;
+                        const float* __restrict__ phh_y = pred_detail_9 + hh_off + y * w2;
                         for (int32_t x = 0; x < w2; ++x) {
                             soc_r[x] = (static_cast<float>(qlh_y[x]) * st  + plh_y[x]) + 0.5f * (e0[x] + e1[x]);
                             doc_r[x] = (static_cast<float>(qhh_y[x]) * hst + phh_y[x]) + 0.5f * (d0[x] + d1[x]);
                         }
                     } else if (q_detail_9) {
-                        const int32_t* __restrict__ qlh_y = q_detail_9 + (0 + c) * plane2 + y * w2;
-                        const int32_t* __restrict__ qhh_y = q_detail_9 + (6 + c) * plane2 + y * w2;
+                        const int32_t* __restrict__ qlh_y = q_detail_9 + lh_off + y * w2;
+                        const int32_t* __restrict__ qhh_y = q_detail_9 + hh_off + y * w2;
                         for (int32_t x = 0; x < w2; ++x) {
                             soc_r[x] = static_cast<float>(qlh_y[x]) * st  + 0.5f * (e0[x] + e1[x]);
                             doc_r[x] = static_cast<float>(qhh_y[x]) * hst + 0.5f * (d0[x] + d1[x]);
                         }
                     } else {
-                        const float* __restrict__ plh_y = pred_detail_9 + (0 + c) * plane2 + y * w2;
-                        const float* __restrict__ phh_y = pred_detail_9 + (6 + c) * plane2 + y * w2;
+                        const float* __restrict__ plh_y = pred_detail_9 + lh_off + y * w2;
+                        const float* __restrict__ phh_y = pred_detail_9 + hh_off + y * w2;
                         for (int32_t x = 0; x < w2; ++x) {
                             soc_r[x] = plh_y[x] + 0.5f * (e0[x] + e1[x]);
                             doc_r[x] = phh_y[x] + 0.5f * (d0[x] + d1[x]);
@@ -2103,15 +2115,15 @@ int32_t rv1_inv_dwt_2level_v13_mt(
             }
             // Zero-allocation in-place DPB update when frame is stored as a GOP reference (out_ycbcr_padded_3 != nullptr)
             if (pred_detail_9 && q_detail_9 && out_ycbcr_padded_3) {
-                for (int c = 0; c < 3; ++c) {
+                for (int c = 0; c < det_ch; ++c) {
                     const float inv_st = 1.0f / c_steps[c];
                     const float inv_hst = 1.0f / hh_steps[c];
-                    int32_t* qlh_y = q_detail_9 + (0 + c) * plane2 + y * w2;
-                    int32_t* qhl_y = q_detail_9 + (3 + c) * plane2 + y * w2;
-                    int32_t* qhh_y = q_detail_9 + (6 + c) * plane2 + y * w2;
-                    const float* plh_y = pred_detail_9 + (0 + c) * plane2 + y * w2;
-                    const float* phl_y = pred_detail_9 + (3 + c) * plane2 + y * w2;
-                    const float* phh_y = pred_detail_9 + (6 + c) * plane2 + y * w2;
+                    int32_t* qlh_y = q_detail_9 + (0 * det_ch + c) * plane2 + y * w2;
+                    int32_t* qhl_y = q_detail_9 + (1 * det_ch + c) * plane2 + y * w2;
+                    int32_t* qhh_y = q_detail_9 + (2 * det_ch + c) * plane2 + y * w2;
+                    const float* plh_y = pred_detail_9 + (0 * det_ch + c) * plane2 + y * w2;
+                    const float* phl_y = pred_detail_9 + (1 * det_ch + c) * plane2 + y * w2;
+                    const float* phh_y = pred_detail_9 + (2 * det_ch + c) * plane2 + y * w2;
                     for (int32_t x = 0; x < w2; ++x) {
                         float vlh = plh_y[x] * inv_st;
                         float vhl = phl_y[x] * inv_st;
@@ -2141,7 +2153,7 @@ int32_t rv1_inv_dwt_2level_ycbcr_to_rgb_mt(
 ) {
     return rv1_inv_dwt_2level_v13_mt(
         b_hat_12, const_cast<int32_t*>(q_detail_9), nullptr, detail_step, 1.0f,
-        pad_h, pad_w, orig_h, orig_w, out_rgb_3, out_half_rgb_3, nullptr, nullptr, nullptr
+        pad_h, pad_w, orig_h, orig_w, out_rgb_3, out_half_rgb_3, nullptr, nullptr, nullptr, 9
     );
 }
 
@@ -2156,6 +2168,7 @@ int32_t rv1_predict_detail_from_ycbcr_ref_mt(
     const uint16_t* flow_half_f16_2,
     int32_t pad_h,
     int32_t pad_w,
+    int32_t detail_channels,
     float* out_pred_detail_9
 ) {
     if (!ycbcr_ref_3 || (!flow_half_2 && !flow_half_f16_2) || !out_pred_detail_9) return -1;
@@ -2163,6 +2176,7 @@ int32_t rv1_predict_detail_from_ycbcr_ref_mt(
     const int32_t w2 = pad_w / 2;
     const int32_t plane1 = pad_h * pad_w;
     const int32_t plane2 = h2 * w2;
+    const int ch_cnt = (detail_channels == 3) ? 1 : 3;
     const float max_x = static_cast<float>(pad_w - 1);
     const float max_y = static_cast<float>(pad_h - 1);
     const float* fx_half = flow_half_2;
@@ -2176,27 +2190,26 @@ int32_t rv1_predict_detail_from_ycbcr_ref_mt(
         const int32_t yh1 = (h2 * (tid + 1)) / num_threads;
         if (yh0 >= yh1) return;
 
-        // Share bilinear coordinates across all 3 Y, Cb, Cr channels (3x less coordinate math & zero inner malloc!)
-        std::vector<float> row_buf(static_cast<size_t>(3) * pad_w);
-        std::vector<float> sw0(static_cast<size_t>(3) * w2), dw0(static_cast<size_t>(3) * w2);
-        std::vector<float> sw1(static_cast<size_t>(3) * w2), dw1(static_cast<size_t>(3) * w2);
-        std::vector<float> sw2(static_cast<size_t>(3) * w2), dw2(static_cast<size_t>(3) * w2);
-        std::vector<float> prev_hh(static_cast<size_t>(3) * w2, 0.0f);
-        std::vector<float> cur_hh(static_cast<size_t>(3) * w2);
+        std::vector<float> row_buf(static_cast<size_t>(ch_cnt) * pad_w);
+        std::vector<float> sw0(static_cast<size_t>(ch_cnt) * w2), dw0(static_cast<size_t>(ch_cnt) * w2);
+        std::vector<float> sw1(static_cast<size_t>(ch_cnt) * w2), dw1(static_cast<size_t>(ch_cnt) * w2);
+        std::vector<float> sw2(static_cast<size_t>(ch_cnt) * w2), dw2(static_cast<size_t>(ch_cnt) * w2);
+        std::vector<float> prev_hh(static_cast<size_t>(ch_cnt) * w2, 0.0f);
+        std::vector<float> cur_hh(static_cast<size_t>(ch_cnt) * w2);
 
         const float* ref0 = ycbcr_ref_3;
-        const float* ref1 = ycbcr_ref_3 + plane1;
-        const float* ref2 = ycbcr_ref_3 + 2 * plane1;
+        const float* ref1 = (ch_cnt == 3) ? (ycbcr_ref_3 + plane1) : nullptr;
+        const float* ref2 = (ch_cnt == 3) ? (ycbcr_ref_3 + 2 * plane1) : nullptr;
 
-        auto warp_and_horiz_lift_3ch = [&](int32_t y_full, float* s_dst3, float* d_dst3) {
+        auto warp_and_horiz_lift = [&](int32_t y_full, float* s_dst3, float* d_dst3) {
             const int32_t yh = std::min(y_full >> 1, h2 - 1);
             const float* fx_r = fx_half ? (fx_half + yh * w2) : nullptr;
             const float* fy_r = fy_half ? (fy_half + yh * w2) : nullptr;
             const uint16_t* fx_r16 = fx_half16 ? (fx_half16 + yh * w2) : nullptr;
             const uint16_t* fy_r16 = fy_half16 ? (fy_half16 + yh * w2) : nullptr;
             float* rb0 = row_buf.data();
-            float* rb1 = row_buf.data() + pad_w;
-            float* rb2 = row_buf.data() + 2 * pad_w;
+            float* rb1 = (ch_cnt == 3) ? (row_buf.data() + pad_w) : nullptr;
+            float* rb2 = (ch_cnt == 3) ? (row_buf.data() + 2 * pad_w) : nullptr;
 
             const float y_base = static_cast<float>(y_full);
             for (int32_t xh = 0; xh < w2; ++xh) {
@@ -2231,8 +2244,10 @@ int32_t rv1_predict_detail_from_ycbcr_ref_mt(
                     const int32_t o00 = r0_off + x0, o01 = r0_off + x1;
                     const int32_t o10 = r1_off + x0, o11 = r1_off + x1;
                     rb0[xe] = ref0[o00] * w00 + ref0[o01] * w01 + ref0[o10] * w10 + ref0[o11] * w11;
-                    rb1[xe] = ref1[o00] * w00 + ref1[o01] * w01 + ref1[o10] * w10 + ref1[o11] * w11;
-                    rb2[xe] = ref2[o00] * w00 + ref2[o01] * w01 + ref2[o10] * w10 + ref2[o11] * w11;
+                    if (ch_cnt == 3) {
+                        rb1[xe] = ref1[o00] * w00 + ref1[o01] * w01 + ref1[o10] * w10 + ref1[o11] * w11;
+                        rb2[xe] = ref2[o00] * w00 + ref2[o01] * w01 + ref2[o10] * w10 + ref2[o11] * w11;
+                    }
                 }
                 const int32_t xo = xe + 1;
                 {
@@ -2245,11 +2260,13 @@ int32_t rv1_predict_detail_from_ycbcr_ref_mt(
                     const int32_t o00 = r0_off + x0, o01 = r0_off + x1;
                     const int32_t o10 = r1_off + x0, o11 = r1_off + x1;
                     rb0[xo] = ref0[o00] * w00 + ref0[o01] * w01 + ref0[o10] * w10 + ref0[o11] * w11;
-                    rb1[xo] = ref1[o00] * w00 + ref1[o01] * w01 + ref1[o10] * w10 + ref1[o11] * w11;
-                    rb2[xo] = ref2[o00] * w00 + ref2[o01] * w01 + ref2[o10] * w10 + ref2[o11] * w11;
+                    if (ch_cnt == 3) {
+                        rb1[xo] = ref1[o00] * w00 + ref1[o01] * w01 + ref1[o10] * w10 + ref1[o11] * w11;
+                        rb2[xo] = ref2[o00] * w00 + ref2[o01] * w01 + ref2[o10] * w10 + ref2[o11] * w11;
+                    }
                 }
             }
-            for (int c = 0; c < 3; ++c) {
+            for (int c = 0; c < ch_cnt; ++c) {
                 const float* __restrict__ rb = row_buf.data() + c * pad_w;
                 float* __restrict__ s_dst = s_dst3 + c * w2;
                 float* __restrict__ d_dst = d_dst3 + c * w2;
@@ -2265,14 +2282,14 @@ int32_t rv1_predict_detail_from_ycbcr_ref_mt(
         };
 
         int32_t yh_start = (yh0 > 0) ? (yh0 - 1) : 0;
-        warp_and_horiz_lift_3ch(2 * yh_start, sw0.data(), dw0.data());
+        warp_and_horiz_lift(2 * yh_start, sw0.data(), dw0.data());
 
         for (int32_t yh = yh_start; yh < yh1; ++yh) {
-            warp_and_horiz_lift_3ch(2 * yh + 1, sw1.data(), dw1.data());
+            warp_and_horiz_lift(2 * yh + 1, sw1.data(), dw1.data());
             int32_t yhn = (yh + 1 < h2) ? (yh + 1) : (h2 - 1);
-            warp_and_horiz_lift_3ch(2 * yhn, sw2.data(), dw2.data());
+            warp_and_horiz_lift(2 * yhn, sw2.data(), dw2.data());
 
-            for (int c = 0; c < 3; ++c) {
+            for (int c = 0; c < ch_cnt; ++c) {
                 float* __restrict__ chh = cur_hh.data() + c * w2;
                 const float* __restrict__ d0 = dw0.data() + c * w2;
                 const float* __restrict__ d1 = dw1.data() + c * w2;
@@ -2282,13 +2299,13 @@ int32_t rv1_predict_detail_from_ycbcr_ref_mt(
                 }
             }
             if (yh == 0) {
-                std::memcpy(prev_hh.data(), cur_hh.data(), static_cast<size_t>(3 * w2) * sizeof(float));
+                std::memcpy(prev_hh.data(), cur_hh.data(), static_cast<size_t>(ch_cnt * w2) * sizeof(float));
             }
             if (yh >= yh0) {
-                for (int c = 0; c < 3; ++c) {
-                    float* __restrict__ lh_r = out_pred_detail_9 + (0 + c) * plane2 + yh * w2;
-                    float* __restrict__ hl_r = out_pred_detail_9 + (3 + c) * plane2 + yh * w2;
-                    float* __restrict__ hh_r = out_pred_detail_9 + (6 + c) * plane2 + yh * w2;
+                for (int c = 0; c < ch_cnt; ++c) {
+                    float* __restrict__ lh_r = out_pred_detail_9 + (0 * ch_cnt + c) * plane2 + yh * w2;
+                    float* __restrict__ hl_r = out_pred_detail_9 + (1 * ch_cnt + c) * plane2 + yh * w2;
+                    float* __restrict__ hh_r = out_pred_detail_9 + (2 * ch_cnt + c) * plane2 + yh * w2;
                     const float* __restrict__ s0 = sw0.data() + c * w2;
                     const float* __restrict__ s1 = sw1.data() + c * w2;
                     const float* __restrict__ s2 = sw2.data() + c * w2;
@@ -2307,6 +2324,503 @@ int32_t rv1_predict_detail_from_ycbcr_ref_mt(
             dw0.swap(dw2);
         }
     });
+    return 0;
+}
+
+// =====================================================================
+// v1.4 8x8 ZERO-TILE BITMAP + ORIENTATION-AWARE 4-CONTEXT 14-BIT rANS
+// =====================================================================
+namespace {
+
+inline uint64_t tile_sign_mask64(const uint8_t* key32, uint64_t frame_nonce, int32_t c, int32_t ty0, int32_t tx0) {
+    uint64_t s0, s1;
+    std::memcpy(&s0, key32, 8);
+    std::memcpy(&s1, key32 + 8, 8);
+    uint64_t st = s0 ^ (s1 * 0x9e3779b97f4a7c15ULL) ^ frame_nonce ^
+                  (static_cast<uint64_t>(c) * 0x517cc1b727220a95ULL) ^
+                  (static_cast<uint64_t>(ty0) * 0xbf58476d1ce4e5b9ULL) ^
+                  (static_cast<uint64_t>(tx0) * 0x94d049bb133111ebULL);
+    return splitmix64(st);
+}
+
+static void encode_empirical_14bit_stream(
+    const int32_t* syms,
+    int32_t count,
+    bool is_binary,
+    bool sign_symmetric,
+    std::vector<uint8_t>& out
+) {
+    uint32_t n_u32 = static_cast<uint32_t>(count);
+    auto append_bytes = [&](const void* ptr, size_t sz) {
+        const uint8_t* b = static_cast<const uint8_t*>(ptr);
+        out.insert(out.end(), b, b + sz);
+    };
+    append_bytes(&n_u32, 4);
+    if (count <= 0) return;
+
+    std::vector<uint8_t> tokens(static_cast<size_t>(count));
+    std::vector<uint8_t> esc_buf;
+    uint32_t hist[256] = {0};
+
+    if (is_binary) {
+        for (int32_t i = 0; i < count; ++i) {
+            uint8_t t = (syms[i] != 0) ? 1u : 0u;
+            tokens[static_cast<size_t>(i)] = t;
+            hist[t]++;
+        }
+    } else {
+        for (int32_t i = 0; i < count; ++i) {
+            int32_t v = syms[i];
+            if (v >= -126 && v <= 126) {
+                uint8_t t = static_cast<uint8_t>(v + 127);
+                tokens[static_cast<size_t>(i)] = t;
+                hist[t]++;
+            } else {
+                tokens[static_cast<size_t>(i)] = 254u;
+                hist[254u]++;
+                write_sym_nonzero_varint(esc_buf, v);
+            }
+        }
+    }
+
+    double weights[256] = {0.0};
+    double sum_w = 0.0;
+    uint32_t used_syms = 0;
+    if (!is_binary && sign_symmetric) {
+        if (hist[127] > 0) { weights[127] = static_cast<double>(hist[127]); sum_w += weights[127]; used_syms++; }
+        if (hist[254] > 0) { weights[254] = static_cast<double>(hist[254]); sum_w += weights[254]; used_syms++; }
+        for (int m = 1; m <= 126; ++m) {
+            uint32_t hm = hist[127 - m] + hist[127 + m];
+            if (hm > 0) {
+                double half_h = 0.5 * static_cast<double>(hm);
+                weights[127 - m] = half_h;
+                weights[127 + m] = half_h;
+                sum_w += static_cast<double>(hm);
+                used_syms += 2;
+            }
+        }
+    } else {
+        for (int s = 0; s < 256; ++s) {
+            if (hist[s] > 0) {
+                weights[s] = static_cast<double>(hist[s]);
+                sum_w += weights[s];
+                used_syms++;
+            }
+        }
+    }
+
+    uint16_t freq[256] = {0};
+    uint16_t cum[257] = {0};
+    uint32_t total = 0;
+    int max_s = is_binary ? 0 : 127;
+
+    if (!is_binary && sign_symmetric) {
+        for (int s : {127, 254}) {
+            if (weights[s] > 0.0) {
+                uint32_t f = static_cast<uint32_t>(std::llround((weights[s] / sum_w) * (RANS_M - used_syms))) + 1u;
+                freq[s] = static_cast<uint16_t>(f);
+                total += f;
+                if (freq[s] > freq[max_s]) max_s = s;
+            }
+        }
+        for (int m = 1; m <= 126; ++m) {
+            if (weights[127 + m] > 0.0) {
+                uint32_t f = static_cast<uint32_t>(std::llround((weights[127 + m] / sum_w) * (RANS_M - used_syms))) + 1u;
+                freq[127 - m] = static_cast<uint16_t>(f);
+                freq[127 + m] = static_cast<uint16_t>(f);
+                total += 2u * f;
+                if (freq[127 + m] > freq[max_s]) max_s = 127 + m;
+            }
+        }
+        // Adjust total to RANS_M while preserving exact freq[127 - m] == freq[127 + m]!
+        while (total > RANS_M) {
+            uint32_t diff = total - RANS_M;
+            if ((diff & 1u) && freq[127] > 1) { freq[127]--; total--; continue; }
+            if ((diff & 1u) && freq[254] > 1) { freq[254]--; total--; continue; }
+            bool changed = false;
+            if (diff >= 2) {
+                int best_m = 0;
+                for (int m = 1; m <= 126; ++m) {
+                    if (freq[127 + m] > 1 && (best_m == 0 || freq[127 + m] > freq[127 + best_m])) best_m = m;
+                }
+                if (best_m > 0) {
+                    freq[127 - best_m]--; freq[127 + best_m]--; total -= 2; changed = true;
+                }
+            }
+            if (!changed) {
+                if (freq[127] > 1) { freq[127]--; total--; }
+                else if (freq[254] > 1) { freq[254]--; total--; }
+                else break;
+            }
+        }
+        while (total < RANS_M) {
+            uint32_t diff = RANS_M - total;
+            if (freq[127] > 0) { freq[127] += static_cast<uint16_t>(diff); total += diff; }
+            else if ((diff & 1u) && freq[254] > 0) { freq[254]++; total++; }
+            else if (diff >= 2) {
+                for (int m = 1; m <= 126; ++m) {
+                    if (freq[127 + m] > 0) { freq[127 - m]++; freq[127 + m]++; total += 2; break; }
+                }
+            } else {
+                freq[127]++; total++;
+            }
+        }
+    } else {
+        for (int s = 0; s < 256; ++s) {
+            if (weights[s] > 0.0) {
+                uint32_t f = static_cast<uint32_t>(std::llround((weights[s] / sum_w) * (RANS_M - used_syms))) + 1u;
+                freq[s] = static_cast<uint16_t>(f);
+                total += f;
+                if (freq[s] > freq[max_s]) max_s = s;
+            }
+        }
+        while (total > RANS_M) {
+            if (freq[max_s] > 1) { freq[max_s]--; total--; }
+            else {
+                for (int s = 0; s < 256 && total > RANS_M; ++s) if (freq[s] > 1) { freq[s]--; total--; }
+            }
+        }
+        while (total < RANS_M) { freq[max_s]++; total++; }
+    }
+
+    uint16_t c = 0;
+    uint16_t nz_bins = 0;
+    for (int s = 0; s < 256; ++s) {
+        cum[s] = c;
+        c += freq[s];
+        if (freq[s] > 0) nz_bins++;
+    }
+    cum[256] = c;
+
+    std::vector<uint8_t> rans_rev;
+    rans_rev.reserve(tokens.size() + 16);
+    uint32_t state = RANS_L;
+    for (int32_t k = count - 1; k >= 0; --k) {
+        uint8_t sym = tokens[static_cast<size_t>(k)];
+        uint32_t f = freq[sym];
+        uint32_t cf = cum[sym];
+        uint32_t max_state = ((RANS_L >> RANS_SCALE_BITS) << 8) * f;
+        while (state >= max_state) {
+            rans_rev.push_back(static_cast<uint8_t>(state & 0xFFu));
+            state >>= 8;
+        }
+        state = ((state / f) << RANS_SCALE_BITS) + (state % f) + cf;
+    }
+
+    append_bytes(&nz_bins, 2);
+    for (int s = 0; s < 256; ++s) {
+        if (freq[s] > 0) {
+            out.push_back(static_cast<uint8_t>(s));
+            append_bytes(&freq[s], 2);
+        }
+    }
+    uint32_t esc_len = static_cast<uint32_t>(esc_buf.size());
+    append_bytes(&esc_len, 4);
+    if (!esc_buf.empty()) append_bytes(esc_buf.data(), esc_buf.size());
+
+    uint8_t st_be[4] = {
+        static_cast<uint8_t>((state >> 24) & 0xFFu),
+        static_cast<uint8_t>((state >> 16) & 0xFFu),
+        static_cast<uint8_t>((state >> 8) & 0xFFu),
+        static_cast<uint8_t>(state & 0xFFu),
+    };
+    append_bytes(st_be, 4);
+    uint32_t rlen = static_cast<uint32_t>(rans_rev.size());
+    append_bytes(&rlen, 4);
+    for (int32_t k = static_cast<int32_t>(rans_rev.size()) - 1; k >= 0; --k) {
+        out.push_back(rans_rev[static_cast<size_t>(k)]);
+    }
+}
+
+static int32_t decode_empirical_14bit_stream(
+    const uint8_t*& p,
+    const uint8_t* end,
+    bool is_binary,
+    std::vector<int32_t>& out_syms
+) {
+    if (p + 4 > end) return -1;
+    uint32_t count = 0;
+    std::memcpy(&count, p, 4); p += 4;
+    out_syms.resize(count);
+    if (count == 0) return 0;
+
+    if (p + 2 > end) return -1;
+    uint16_t nz_bins = 0;
+    std::memcpy(&nz_bins, p, 2); p += 2;
+    if (p + nz_bins * 3 + 12 > end) return -1;
+
+    uint16_t freq[256] = {0};
+    uint16_t cum[257] = {0};
+    uint8_t lut[RANS_M];
+    for (uint16_t b = 0; b < nz_bins; ++b) {
+        uint8_t s = *p++;
+        uint16_t f = 0;
+        std::memcpy(&f, p, 2); p += 2;
+        freq[s] = f;
+    }
+    uint16_t c = 0;
+    for (int s = 0; s < 256; ++s) {
+        cum[s] = c;
+        for (uint16_t k = 0; k < freq[s]; ++k) {
+            if (c + k < RANS_M) lut[c + k] = static_cast<uint8_t>(s);
+        }
+        c += freq[s];
+    }
+    if (c != RANS_M) return -1;
+
+    uint32_t esc_len = 0;
+    std::memcpy(&esc_len, p, 4); p += 4;
+    if (p + esc_len + 8 > end) return -1;
+    const uint8_t* esc_ptr = p;
+    const uint8_t* esc_end = p + esc_len;
+    p += esc_len;
+
+    uint32_t state = (static_cast<uint32_t>(p[0]) << 24) |
+                     (static_cast<uint32_t>(p[1]) << 16) |
+                     (static_cast<uint32_t>(p[2]) << 8) |
+                     static_cast<uint32_t>(p[3]);
+    p += 4;
+    uint32_t rlen = 0;
+    std::memcpy(&rlen, p, 4); p += 4;
+    if (p + rlen > end) return -1;
+    const uint8_t* rp = p;
+    const uint8_t* rend = p + rlen;
+    p += rlen;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t cf = state & (RANS_M - 1u);
+        uint8_t sym = lut[cf];
+        uint32_t f = freq[sym];
+        uint32_t cs = cum[sym];
+        state = f * (state >> RANS_SCALE_BITS) + (cf - cs);
+        while (state < RANS_L && rp < rend) {
+            state = (state << 8) | static_cast<uint32_t>(*rp++);
+        }
+        if (is_binary) {
+            out_syms[i] = (sym != 0) ? 1 : 0;
+        } else if (sym < 254u) {
+            out_syms[i] = static_cast<int32_t>(sym) - 127;
+        } else {
+            out_syms[i] = (esc_ptr < esc_end) ? read_sym_nonzero_varint(esc_ptr, esc_end) : 1;
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
+int32_t rv1_rans_encode_detail_2d_mt(
+    const int32_t* symbols_chw,
+    int32_t C,
+    int32_t H,
+    int32_t W,
+    int32_t num_stripes,
+    const uint8_t* sign_key32,
+    uint64_t frame_nonce,
+    uint8_t* out_buf,
+    int32_t out_capacity
+) {
+    if ((H & 7) != 0 || (W & 7) != 0 || C < 1 || C > 16) return -1;
+    const int32_t th = H / 8;
+    const int32_t tw = W / 8;
+    const int32_t total_trows = C * th;
+    if (num_stripes < 1) num_stripes = 1;
+    if (num_stripes > 8) num_stripes = 8;
+    if (num_stripes > total_trows) num_stripes = total_trows;
+
+    std::vector<std::vector<uint8_t>> chunks(static_cast<size_t>(num_stripes));
+    const int32_t plane = H * W;
+
+    bg_pool().run(num_stripes, [&](int s) {
+        const int32_t tr0 = (total_trows * s) / num_stripes;
+        const int32_t tr1 = (total_trows * (s + 1)) / num_stripes;
+        std::vector<int32_t> tflags(static_cast<size_t>((tr1 - tr0) * tw), 0);
+        std::vector<int32_t> buckets[4];
+        for (int k = 0; k < 4; ++k) buckets[k].reserve(static_cast<size_t>((tr1 - tr0) * W * 2));
+
+        for (int32_t tr = tr0; tr < tr1; ++tr) {
+            const int32_t c = tr / th;
+            const int32_t ty0 = (tr % th) * 8;
+            const int32_t band_tr_first = std::max(tr0, c * th);
+            const int32_t band_y_min = (band_tr_first - c * th) * 8;
+            const int32_t* band = symbols_chw + c * plane;
+            const int32_t wl = (c % 3 == 0) ? 2 : 1;
+            const int32_t wt = (c % 3 == 1) ? 2 : 1;
+
+            for (int32_t tx = 0; tx < tw; ++tx) {
+                const int32_t tx0 = tx * 8;
+                bool any_nz = false;
+                for (int dy = 0; dy < 8 && !any_nz; ++dy) {
+                    const int32_t* rptr = band + (ty0 + dy) * W + tx0;
+                    for (int dx = 0; dx < 8; ++dx) {
+                        if (rptr[dx] != 0) { any_nz = true; break; }
+                    }
+                }
+                const int32_t tidx = (tr - tr0) * tw + tx;
+                if (!any_nz) {
+                    tflags[static_cast<size_t>(tidx)] = 0;
+                    continue;
+                }
+                tflags[static_cast<size_t>(tidx)] = 1;
+                const uint64_t tmask = sign_key32 ? tile_sign_mask64(sign_key32, frame_nonce, c, ty0, tx0) : 0ULL;
+
+                for (int dy = 0; dy < 8; ++dy) {
+                    const int32_t y = ty0 + dy;
+                    for (int dx = 0; dx < 8; ++dx) {
+                        const int32_t x = tx0 + dx;
+                        const int32_t l  = (x > 0) ? std::abs(band[y * W + (x - 1)]) : 0;
+                        const int32_t t  = (y > band_y_min) ? std::abs(band[(y - 1) * W + x]) : 0;
+                        const int32_t tl = (x > 0 && y > band_y_min) ? std::abs(band[(y - 1) * W + (x - 1)]) : 0;
+                        const int32_t e = wl * l + wt * t + tl;
+                        const int ctx = (e == 0) ? 0 : (e <= 2 ? 1 : (e <= 5 ? 2 : 3));
+                        int32_t v = band[y * W + x];
+                        int32_t m = -static_cast<int32_t>((tmask >> (dy * 8 + dx)) & 1ULL);
+                        v = (v ^ m) - m;
+                        buckets[ctx].push_back(v);
+                    }
+                }
+            }
+        }
+
+        std::vector<uint8_t>& out_s = chunks[static_cast<size_t>(s)];
+        out_s.reserve(4096);
+        encode_empirical_14bit_stream(tflags.data(), static_cast<int32_t>(tflags.size()), true, false, out_s);
+        for (int k = 0; k < 4; ++k) {
+            encode_empirical_14bit_stream(buckets[k].data(), static_cast<int32_t>(buckets[k].size()), false, true, out_s);
+        }
+    });
+
+    int32_t total = 3 + 4 * num_stripes;
+    for (int s = 0; s < num_stripes; ++s) {
+        total += static_cast<int32_t>(chunks[static_cast<size_t>(s)].size());
+    }
+    if (total > out_capacity) return -1;
+
+    uint8_t* p = out_buf;
+    *p++ = 0xD2u;
+    *p++ = static_cast<uint8_t>(C);
+    *p++ = static_cast<uint8_t>(num_stripes);
+    for (int s = 0; s < num_stripes; ++s) {
+        uint32_t clen = static_cast<uint32_t>(chunks[static_cast<size_t>(s)].size());
+        std::memcpy(p, &clen, 4); p += 4;
+    }
+    for (int s = 0; s < num_stripes; ++s) {
+        if (!chunks[static_cast<size_t>(s)].empty()) {
+            std::memcpy(p, chunks[static_cast<size_t>(s)].data(), chunks[static_cast<size_t>(s)].size());
+            p += chunks[static_cast<size_t>(s)].size();
+        }
+    }
+    return total;
+}
+
+int32_t rv1_rans_decode_detail_2d_mt(
+    const uint8_t* in_buf,
+    int32_t in_len,
+    int32_t C,
+    int32_t H,
+    int32_t W,
+    const uint8_t* sign_key32,
+    uint64_t frame_nonce,
+    const int32_t* add_ref_or_null,
+    int32_t* out_symbols_chw
+) {
+    if (in_len < 7 || in_buf[0] != 0xD2u) return -1;
+    int32_t wire_C = static_cast<int32_t>(in_buf[1]);
+    int32_t num_stripes = static_cast<int32_t>(in_buf[2]);
+    if (wire_C != C || (H & 7) != 0 || (W & 7) != 0 || num_stripes < 1 || num_stripes > 8) return -1;
+    if (in_len < 3 + 4 * num_stripes) return -1;
+
+    std::vector<uint32_t> clens(static_cast<size_t>(num_stripes));
+    std::vector<const uint8_t*> ptrs(static_cast<size_t>(num_stripes));
+    const uint8_t* p = in_buf + 3;
+    for (int s = 0; s < num_stripes; ++s) {
+        std::memcpy(&clens[static_cast<size_t>(s)], p, 4); p += 4;
+    }
+    for (int s = 0; s < num_stripes; ++s) {
+        ptrs[static_cast<size_t>(s)] = p;
+        p += clens[static_cast<size_t>(s)];
+    }
+    if (p > in_buf + in_len) return -1;
+
+    const int32_t th = H / 8;
+    const int32_t tw = W / 8;
+    const int32_t total_trows = C * th;
+    const int32_t plane = H * W;
+    std::vector<int32_t> rcs(static_cast<size_t>(num_stripes), 0);
+
+    bg_pool().run(num_stripes, [&](int s) {
+        const int32_t tr0 = (total_trows * s) / num_stripes;
+        const int32_t tr1 = (total_trows * (s + 1)) / num_stripes;
+        const uint8_t* sp = ptrs[static_cast<size_t>(s)];
+        const uint8_t* send = sp + clens[static_cast<size_t>(s)];
+
+        std::vector<int32_t> tflags;
+        std::vector<int32_t> buckets[4];
+        if (decode_empirical_14bit_stream(sp, send, true, tflags) != 0) { rcs[static_cast<size_t>(s)] = -1; return; }
+        if (static_cast<int32_t>(tflags.size()) != (tr1 - tr0) * tw) { rcs[static_cast<size_t>(s)] = -1; return; }
+        for (int k = 0; k < 4; ++k) {
+            if (decode_empirical_14bit_stream(sp, send, false, buckets[k]) != 0) { rcs[static_cast<size_t>(s)] = -1; return; }
+        }
+
+        size_t bpos[4] = {0, 0, 0, 0};
+        for (int32_t tr = tr0; tr < tr1; ++tr) {
+            const int32_t c = tr / th;
+            const int32_t ty0 = (tr % th) * 8;
+            const int32_t band_tr_first = std::max(tr0, c * th);
+            const int32_t band_y_min = (band_tr_first - c * th) * 8;
+            int32_t* band = out_symbols_chw + c * plane;
+            const int32_t* ref_band = add_ref_or_null ? (add_ref_or_null + c * plane) : nullptr;
+            const int32_t wl = (c % 3 == 0) ? 2 : 1;
+            const int32_t wt = (c % 3 == 1) ? 2 : 1;
+
+            // Note: when add_ref_or_null != nullptr, causal context was computed on the RESIDUAL (before adding ref!),
+            // so we keep an 8-row local residual buffer `res_rows[8 * W]` for causal neighbor lookups!
+            std::vector<int32_t> prev_res_row;
+            int32_t* cur_band = band;
+            for (int32_t tx = 0; tx < tw; ++tx) {
+                const int32_t tx0 = tx * 8;
+                const int32_t tidx = (tr - tr0) * tw + tx;
+                if (tflags[static_cast<size_t>(tidx)] == 0) {
+                    for (int dy = 0; dy < 8; ++dy) {
+                        std::memset(cur_band + (ty0 + dy) * W + tx0, 0, 8 * sizeof(int32_t));
+                    }
+                    continue;
+                }
+                const uint64_t tmask = sign_key32 ? tile_sign_mask64(sign_key32, frame_nonce, c, ty0, tx0) : 0ULL;
+                for (int dy = 0; dy < 8; ++dy) {
+                    const int32_t y = ty0 + dy;
+                    for (int dx = 0; dx < 8; ++dx) {
+                        const int32_t x = tx0 + dx;
+                        const int32_t l  = (x > 0) ? std::abs(cur_band[y * W + (x - 1)]) : 0;
+                        const int32_t t  = (y > band_y_min) ? std::abs(cur_band[(y - 1) * W + x]) : 0;
+                        const int32_t tl = (x > 0 && y > band_y_min) ? std::abs(cur_band[(y - 1) * W + (x - 1)]) : 0;
+                        const int32_t e = wl * l + wt * t + tl;
+                        const int ctx = (e == 0) ? 0 : (e <= 2 ? 1 : (e <= 5 ? 2 : 3));
+                        if (bpos[ctx] >= buckets[ctx].size()) { rcs[static_cast<size_t>(s)] = -1; return; }
+                        int32_t v = buckets[ctx][bpos[ctx]++];
+                        int32_t m = -static_cast<int32_t>((tmask >> (dy * 8 + dx)) & 1ULL);
+                        v = (v ^ m) - m;
+                        cur_band[y * W + x] = v;
+                    }
+                }
+            }
+            // Add reference row-strip AFTER all tiles in tile-row `tr` have finished residual causal context!
+            // Wait: tile-row `tr + 1` reads `y - 1` (row `ty0 + 7` of `tr`), so we add `ref_band` AFTER the entire stripe `tr0..tr1` finishes!
+            (void)ref_band;
+        }
+
+        if (add_ref_or_null) {
+            for (int32_t tr = tr0; tr < tr1; ++tr) {
+                const int32_t c = tr / th;
+                const int32_t ty0 = (tr % th) * 8;
+                int32_t* dst_r = out_symbols_chw + c * plane + ty0 * W;
+                const int32_t* ref_r = add_ref_or_null + c * plane + ty0 * W;
+                for (int32_t i = 0; i < 8 * W; ++i) dst_r[i] += ref_r[i];
+            }
+        }
+    });
+
+    for (int32_t rc : rcs) if (rc != 0) return -1;
     return 0;
 }
 

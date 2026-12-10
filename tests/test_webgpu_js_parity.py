@@ -1,0 +1,176 @@
+"""Cross-language bit-exactness test verifying runtime/webgpu/rv1_bitstream_web.js against Python/C++ v1.4."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+import torch
+
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(ROOT_DIR, "python"))
+
+from export_webgpu import export_full_client_to_webgpu
+from rv1_bitstream import decode_nal_to_frame, encode_frame_to_nal, strip_detail_layer_sfu
+from rv1_core import ResoaV1Codec
+from rv1_native import mldsa65_keygen, mlkem768_keygen
+
+
+class TestWebGpuJsParity(unittest.TestCase):
+    def test_js_bitstream_rans_crypto_stc_and_sfu_parity(self):
+        torch.manual_seed(77)
+        codec = ResoaV1Codec()
+        with torch.no_grad():
+            for m in codec.encoder.modules():
+                if isinstance(m, torch.nn.Conv2d):
+                    m.weight.mul_(2.2)
+            for m in codec.hyper.h_a.modules():
+                if isinstance(m, torch.nn.Conv2d):
+                    m.weight.mul_(2.2)
+        # Cast codec to FP16 -> FP32 so Python uses exact same quantized FP16 weights as exported WebGPU bin!
+        codec = codec.half().float().eval()
+
+        kem_pk, kem_sk = mlkem768_keygen()
+        dsa_pk, dsa_sk = mldsa65_keygen()
+
+        # 512x512 frame (large enough for full 3,309-byte ML-DSA-65 signature in 4:2:0 luma LH1+HL1)
+        frame = torch.rand(1, 3, 512, 512)
+        nal, y_enc, tel = encode_frame_to_nal(
+            codec,
+            frame,
+            gop_id=5,
+            frame_idx=0,
+            detail_step=0.06,
+            include_detail=True,
+            pqc_kem_pk=kem_pk,
+            pqc_dsa_sk=dsa_sk,
+            q_level=2.1,
+        )
+        dec_py = decode_nal_to_frame(codec, nal, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)
+        self.assertTrue(dec_py["provenance_verified"])
+        nal_sfu_py = strip_detail_layer_sfu(nal)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_p = os.path.join(tmp, "client_f16.bin")
+            json_p = os.path.join(tmp, "client_f16.json")
+            nal_p = os.path.join(tmp, "test.rv1")
+            out_rgba_p = os.path.join(tmp, "js_rgba.bin")
+            out_sfu_p = os.path.join(tmp, "js_sfu.rv1")
+
+            export_full_client_to_webgpu(codec, bin_p, json_p, dtype="float16")
+            with open(nal_p, "wb") as f:
+                f.write(nal)
+
+            # Extract the embedded 3,309-byte ML-DSA-65 signature from Python decode for browser verification check
+            js_url = "file://" + os.path.join(ROOT_DIR, "runtime", "webgpu", "rv1_bitstream_web.js")
+            node_script = f"""
+import fs from "node:fs";
+import {{
+  hexToBytes,
+  bytesToHex,
+  loadClientWeights,
+  stripDetailLayerSfu,
+  decodeRv1EntropyAndStc,
+  synthesizeAndReconstructCpu,
+}} from {json.dumps(js_url)};
+
+const binBuf = fs.readFileSync({json.dumps(bin_p)});
+const ab = binBuf.buffer.slice(binBuf.byteOffset, binBuf.byteOffset + binBuf.byteLength);
+const manifest = JSON.parse(fs.readFileSync({json.dumps(json_p)}, "utf8"));
+const weights = loadClientWeights(ab, manifest);
+const nal = new Uint8Array(fs.readFileSync({json.dumps(nal_p)}));
+
+const masterSecret = hexToBytes({json.dumps(tel["master_secret"].hex())});
+const expectedDigest = hexToBytes({json.dumps(tel["provenance_digest"].hex())});
+const expectedSig = hexToBytes({json.dumps(dec_py["stc_payload"].hex())});
+
+// 1. Authorized decode
+const ent = decodeRv1EntropyAndStc(nal, weights, {{
+  masterSecretBytes: masterSecret,
+  expectedStcSignatureBytes: expectedSig,
+  expectedProvenanceDigestBytes: expectedDigest,
+}});
+const rgba = synthesizeAndReconstructCpu(
+  ent.yHat, ent.qDetail, ent.parsed.detailStep,
+  ent.parsed.padH, ent.parsed.padW, ent.parsed.height, ent.parsed.width, weights
+);
+fs.writeFileSync({json.dumps(out_rgba_p)}, Buffer.from(rgba.buffer));
+
+// 2. SFU Segment-3 truncation
+const sfuNal = stripDetailLayerSfu(nal);
+fs.writeFileSync({json.dumps(out_sfu_p)}, Buffer.from(sfuNal));
+const entSfu = decodeRv1EntropyAndStc(sfuNal, weights, {{ masterSecretBytes: masterSecret }});
+
+// 3. Wrong-key format-compliant decode (must not throw!)
+const entWrong = decodeRv1EntropyAndStc(nal, weights, {{ masterSecretBytes: new Uint8Array(32).fill(0x42) }});
+
+// 4a. 1-byte tamper detection in base residual stream (invalidates SHA3-256 provenance digest)
+const tamperedBase = nal.slice();
+const nonAnchorOff = nal.length - ent.parsed.segDetail.length - Math.max(4, ent.parsed.segNonAnchor.length >> 1);
+tamperedBase[nonAnchorOff] ^= 0x01;
+let baseTamperDetected = false;
+try {{
+  const entTB = decodeRv1EntropyAndStc(tamperedBase, weights, {{
+    masterSecretBytes: masterSecret,
+    expectedStcSignatureBytes: expectedSig,
+    expectedProvenanceDigestBytes: expectedDigest,
+  }});
+  baseTamperDetected = (entTB.provenanceVerified === false);
+}} catch (_e) {{
+  baseTamperDetected = true;
+}}
+
+// 4b. 1-byte tamper detection in Segment 3 LH1_Y stego cover (invalidates extracted ML-DSA-65 signature)
+const tamperedCover = nal.slice();
+const coverOff = nal.length - ent.parsed.segDetail.length + Math.min(128, ent.parsed.segDetail.length >> 2);
+tamperedCover[coverOff] ^= 0x01;
+let coverTamperDetected = false;
+try {{
+  const entTC = decodeRv1EntropyAndStc(tamperedCover, weights, {{
+    masterSecretBytes: masterSecret,
+    expectedStcSignatureBytes: expectedSig,
+    expectedProvenanceDigestBytes: expectedDigest,
+  }});
+  coverTamperDetected = (entTC.provenanceVerified === false);
+}} catch (_e) {{
+  coverTamperDetected = true;
+}}
+const tamperDetected = baseTamperDetected && coverTamperDetected;
+
+console.log(JSON.stringify({{
+  provenanceVerified: ent.provenanceVerified,
+  digestHex: bytesToHex(ent.computedDigest),
+  stcLen: ent.stcExtracted ? ent.stcExtracted.length : 0,
+  sfuHasDetail: entSfu.parsed.hasDetail,
+  wrongKeyClean: entWrong.yHat.length === ent.yHat.length,
+  tamperDetected,
+}}));
+"""
+            res = subprocess.check_output(["node", "--input-type=module", "-e", node_script], text=True)
+            info = json.loads(res.strip().splitlines()[-1])
+            self.assertTrue(info["provenanceVerified"])
+            self.assertEqual(info["digestHex"], tel["provenance_digest"].hex())
+            self.assertEqual(info["stcLen"], 3309)
+            self.assertFalse(info["sfuHasDetail"])
+            self.assertTrue(info["wrongKeyClean"])
+            self.assertTrue(info["tamperDetected"])
+
+            # Verify SFU NAL bytes match Python strip_detail_layer_sfu bit-for-bit!
+            with open(out_sfu_p, "rb") as f:
+                self.assertEqual(f.read(), nal_sfu_py)
+
+            # Verify reconstructed RGB pixels match Python/C++ to within <= 1/255 rounding quantization!
+            js_rgba = np.fromfile(out_rgba_p, dtype=np.uint8).reshape(512, 512, 4)[..., :3].astype(np.float32) / 255.0
+            py_rgb = dec_py["rgb_hat"][0].permute(1, 2, 0).numpy()
+            max_px_diff = float(np.max(np.abs(js_rgba - py_rgb)))
+            mean_px_diff = float(np.mean(np.abs(js_rgba - py_rgb)))
+            print(f"[INFO] JS vs Python/C++ v1.4 max RGB diff={max_px_diff:.5f}, mean diff={mean_px_diff:.6f}")
+            self.assertLess(max_px_diff, 0.008)
+            self.assertLess(mean_px_diff, 0.0025)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,11 +1,13 @@
 """
-Resoa-V1 (RV1) v1.3 Core Neural, Wavelet, Phase-Coherent Motion, and Format-Compliant Cipher Modules.
+Resoa-V1 (RV1) v1.4 Core Neural, Wavelet, Phase-Coherent Motion, SC-ChARM Context,
+Continuous Variable-Rate Gain Bank, and Format-Compliant Post-Quantum Cipher Modules.
 
 All non-learned primitives are public domain / expired prior art:
 - 2-Level LeGall 5/3 integer-reversible lifting DWT (LeGall 1988; Sweldens 1996)
-- Phase-coherent LL1 bilinear warping + forward 5/3 lifting wavelet prediction
-- 2-pass parallel depthwise checkerboard context model + 14-bit active-support Gaussian rANS
-- Cryptographic SHAKE-256 Fisher-Yates measure-preserving selective encryption (0.000% overhead)
+- Phase-coherent 2-scale LL1 bilinear warping + forward 5/3 lifting wavelet prediction
+- 3-wavefront Dual-Slice Spatial-Channel Checkerboard Context (SC-ChARM) + 14-bit Gaussian rANS
+- Continuous variable-rate latent & motion gain banks (64 quality levels from 1 unified model)
+- Cryptographic SHAKE-256 Fisher-Yates measure-preserving selective encryption (0.000 bits/sym Shannon overhead)
 """
 
 from __future__ import annotations
@@ -74,6 +76,13 @@ def sigmas_to_scale_indices_torch(sigmas: torch.Tensor) -> torch.Tensor:
     return torch.clamp(idx, 0, 63).to(torch.uint8)
 
 
+def log_sigmas_to_scale_indices_torch(log_sigmas: torch.Tensor) -> torch.Tensor:
+    """Direct GPU mapping from log_sigma to [0..63] uint8 rANS scale index (skips redundant exp+log)."""
+    ls = torch.clamp(log_sigmas.float(), min=-2.2, max=3.6)
+    idx = torch.floor((ls + 2.207274913) * 10.6848905 + 0.5)
+    return torch.clamp(idx, 0, 63).to(torch.uint8)
+
+
 # =====================================================================
 # 2. DETERMINISTIC 2D LEGALL 5/3 LIFTING DWT (FLOAT & EXACT INTEGER)
 # =====================================================================
@@ -84,7 +93,6 @@ class LiftingDWT2D(nn.Module):
         super().__init__()
         g_low = torch.tensor([0.0, 0.5, 1.0, 0.5, 0.0, 0.0], dtype=torch.float32)
         g_high = torch.tensor([0.0, -0.125, -0.25, 0.75, -0.25, -0.125], dtype=torch.float32)
-        # Grouped [12, 1, 6, 6] weight for groups=3 (3x fewer FLOPs than dense 12x3x6x6!)
         w_inv_grp = torch.zeros(12, 1, 6, 6, dtype=torch.float32)
         for c in range(3):
             for b_idx, (gy, gx) in enumerate([(g_low, g_low), (g_high, g_low), (g_low, g_high), (g_high, g_high)]):
@@ -92,7 +100,7 @@ class LiftingDWT2D(nn.Module):
         self.register_buffer("inv53_grp_weight", w_inv_grp, persistent=False)
 
     def fast_inverse_gpu(self, b_12: torch.Tensor) -> torch.Tensor:
-        """Grouped single-kernel GPU LeGall 5/3 synthesis (matches inverse() to 1.79e-7; 3x fewer FLOPs)."""
+        """Grouped single-kernel GPU LeGall 5/3 synthesis."""
         B, _, H4, W4 = b_12.shape
         b_grp = b_12.view(B, 4, 3, H4, W4).transpose(1, 2).reshape(B, 12, H4, W4)
         return F.conv_transpose2d(
@@ -201,7 +209,7 @@ class LiftingDWT2D(nn.Module):
 
 
 # =====================================================================
-# 3. ASYMMETRIC NEURAL TRANSFORMS (H/16 LATENT, <75K PARAM DECODER)
+# 3. ASYMMETRIC NEURAL TRANSFORMS (H/16 LATENT, 71.8K PARAM DECODER)
 # =====================================================================
 class GatedConvBlock(nn.Module):
     """High-capacity SwiGLU-gated residual block for server/desktop encoding."""
@@ -218,25 +226,27 @@ class GatedConvBlock(nn.Module):
 
 class AnalysisEncoder(nn.Module):
     """
-    v1.3 High-Resolution Wavelet-Residual Encoder:
-    Maps Level-2 DWT residual [B, 12, H/4, W/4] -> Latent [B, 64, H/16, W/16]
-    (4x sharper spatial grid and 1.33x higher latent dimensionality per pixel than v1.2 H/32).
+    v1.4 Conditional Wavelet-Feature Encoder:
+    Maps [B_t - B_pred, B_t * (1 - alpha), B_pred] [B, 36, H/4, W/4] -> Latent [B, 96, H/16, W/16].
+    Allows pixel-wise conditional switching between residual inter coding and intra coding in
+    disoccluded/fast-motion regions without doubling misaligned edge energy.
     """
 
-    def __init__(self, in_ch: int = 12, latent_ch: int = 64):
+    def __init__(self, in_ch: int = 36, latent_ch: int = 96):
         super().__init__()
+        self.in_ch = in_ch
         self.net = nn.Sequential(
-            nn.Conv2d(in_ch, 96, kernel_size=3, stride=2, padding=1),  # H/8
-            GatedConvBlock(96),
-            GatedConvBlock(96),
-            GatedConvBlock(96),
-            nn.Conv2d(96, latent_ch, kernel_size=3, stride=2, padding=1),  # H/16
+            nn.Conv2d(in_ch, 128, kernel_size=3, stride=2, padding=1),  # H/8
+            GatedConvBlock(128),
+            GatedConvBlock(128),
+            GatedConvBlock(128),
+            nn.Conv2d(128, latent_ch, kernel_size=3, stride=2, padding=1),  # H/16
             GatedConvBlock(latent_ch),
             GatedConvBlock(latent_ch),
         )
 
-    def forward(self, b_res: torch.Tensor) -> torch.Tensor:
-        return self.net(b_res)
+    def forward(self, x_cond: torch.Tensor) -> torch.Tensor:
+        return self.net(x_cond)
 
 
 class DepthwiseResBlock(nn.Module):
@@ -254,12 +264,13 @@ class DepthwiseResBlock(nn.Module):
 
 class LightweightSynthesisDecoder(nn.Module):
     """
-    v1.3 Ultra-Lightweight Synthesis Decoder (68,752 params = 137.5 KB FP16; <150k budget).
-    Maps latent [B, 64, H/16, W/16] -> Level-2 DWT residual [B, 12, H/4, W/4] in 2 PixelShuffle(2) stages.
-    Preserves exact 16.0x peak GPU VRAM reduction vs. matched 2-stage PixelSpaceSynthesisDecoder.
+    v1.4 Ultra-Lightweight Synthesis Decoder (71,824 params = 143.6 KB FP16; <150k budget).
+    Maps latent [B, 96, H/16, W/16] -> Level-2 DWT residual [B, 12, H/4, W/4] in 2 PixelShuffle(2) stages.
+    Preserves exact 16.0x peak GPU VRAM reduction vs. matched 2-stage PixelSpaceSynthesisDecoder
+    and maps 1:1 to WebGPU rv1_decode.wgsl compute shaders.
     """
 
-    def __init__(self, latent_ch: int = 64, out_ch: int = 12):
+    def __init__(self, latent_ch: int = 96, out_ch: int = 12):
         super().__init__()
         self.in_proj = nn.Conv2d(latent_ch, 96, 1)
         self.in_act = nn.GELU()
@@ -273,7 +284,6 @@ class LightweightSynthesisDecoder(nn.Module):
         self.res2c = DepthwiseResBlock(64)
         self.up2 = nn.Conv2d(64, out_ch * 4, 1)
         self.ps2 = nn.PixelShuffle(2)  # H/4
-        # Near-zero residual output init prevents 4-hop quantization noise explosion at epoch 0
         nn.init.normal_(self.up2.weight, mean=0.0, std=0.005)
         nn.init.zeros_(self.up2.bias)
 
@@ -283,7 +293,7 @@ class LightweightSynthesisDecoder(nn.Module):
 
 
 # =====================================================================
-# 4. PHASE-COHERENT WAVELET MOTION CODEC & LOW-DELAY HIERARCHICAL GOP
+# 4. PHASE-COHERENT 2-SCALE WAVELET MOTION & HIERARCHICAL GOP ALLOCATION
 # =====================================================================
 def get_gop_reference(frame_idx: int, gop_size: int = 32) -> Optional[int]:
     """
@@ -318,52 +328,93 @@ def compute_gop_hop_depth(frame_idx: int, gop_size: int = 32) -> int:
     return hops
 
 
+def is_gop_reference_frame(frame_idx: int, gop_size: int = 32) -> bool:
+    """Return True iff another frame in the GOP references `frame_idx` (even indices in 32-GOP)."""
+    local_idx = frame_idx % gop_size
+    return (local_idx % 2) == 0 and local_idx != (gop_size - 1)
+
+
+def get_gop_frame_qp(
+    q_base: float, detail_step_base: float, frame_idx: int, gop_size: int = 32
+) -> Tuple[float, float]:
+    """
+    Hierarchical temporal R-D allocation across the 4-hop causal GOP pyramid:
+    boosts keyframe/anchor fidelity (reducing downstream prediction residual) while assigning
+    coarser quantization to non-referenced hop-4 leaf frames (50% of GOP, zero error propagation).
+    """
+    hops = compute_gop_hop_depth(frame_idx, gop_size)
+    if hops == 0:
+        return min(3.0, q_base + 0.19), detail_step_base * 0.92
+    if hops == 1:
+        return q_base, detail_step_base * 1.08
+    if hops == 2:
+        return max(0.0, q_base - 0.12), detail_step_base * 1.25
+    if hops == 3:
+        return max(0.0, q_base - 0.24), detail_step_base * 1.48
+    # Hop 4: disposable non-referenced odd leaf frames
+    return max(0.0, q_base - 0.38), detail_step_base * 1.80
+
+
 class QuantizedLatentMotionCodec(nn.Module):
     """
-    v1.3 Phase-Coherent Coarse-to-Fine Wavelet Motion Codec.
-    - Encoder (server-only): 2-scale coarse-to-fine optical flow estimator on anti-aliased LL1 (H/2 -> H/4 -> H/8)
-      compressing motion + disocclusion confidence into quantized v_hat [B, 32, H/32, W/32].
-    - Decoder (client): fast PixelShuffle decoder m_s(v_hat) -> half-res flow [B, 2, H/2, W/2] + subband gate alpha.
-      Warps smooth LL1_ref_hat BEFORE applying forward 5/3 lifting DWT -> zero wavelet phase-flip aliasing
-      and zero dependency on Segment 3 (preserving 100% drift-free SFU layer dropping!).
+    v1.4 Phase-Coherent 2-Scale Coarse-to-Fine Wavelet Motion & Temporal Feature Codec.
+    - Encoder: 2-scale pyramid (H/16 -> H/8 coarse warp -> H/4 residual refinement) tracking fast 40+ px motion.
+    - Decoder: synthesizes half-res flow, spatial subband confidence gate `alpha`, learned wavelet residual
+      refinement `b_delta`, and an H/16 temporal entropy context tensor `temp_ent_ctx` [B, 48, H/16, W/16].
     """
 
-    def __init__(self, base_ch: int = 12, motion_ch: int = 32):
+    def __init__(self, base_ch: int = 12, motion_ch: int = 32, ent_ctx_ch: int = 48):
         super().__init__()
-        # Coarse flow head at H/8 (7x7 effective receptive field at H/8 => +-28 full-res pixels)
+        self.base_ch = base_ch
+        self.ent_ctx_ch = ent_ctx_ch
+        # Scale 1: Macro-motion head (H/4 -> H/8 -> H/16 receptive field => +-48 full-res px)
         self.coarse_flow = nn.Sequential(
-            nn.Conv2d(6, 48, kernel_size=3, stride=2, padding=1),  # H/4 -> H/8
+            nn.Conv2d(6, 48, kernel_size=3, stride=2, padding=1),  # H/8
             nn.GELU(),
-            nn.Conv2d(48, 48, kernel_size=3, padding=1),
+            nn.Conv2d(48, 64, kernel_size=3, stride=2, padding=1),  # H/16
+            nn.GELU(),
+            nn.Conv2d(64, 64, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(64, 2 * 4, kernel_size=3, padding=1),
+            nn.PixelShuffle(2),  # H/8
+        )
+        # Scale 2: Fine residual flow refinement at H/4
+        self.fine_flow = nn.Sequential(
+            nn.Conv2d(11, 48, kernel_size=3, padding=1),
             nn.GELU(),
             nn.Conv2d(48, 2, kernel_size=3, padding=1),
         )
-        # Fine residual + confidence encoder mapping [curr_d2, warped_d2, diff, flow_c] (11 ch @ H/4) -> v_t @ H/32
+        nn.init.zeros_(self.fine_flow[-1].weight)
+        nn.init.zeros_(self.fine_flow[-1].bias)
+
+        # Motion latent encoder mapping [curr_d2, warped_fine, diff_fine, flow_fine] (11 ch @ H/4) -> v_t @ H/32
         self.m_a = nn.Sequential(
             nn.Conv2d(11, 64, kernel_size=3, stride=2, padding=1),  # H/8
             nn.GELU(),
+            GatedConvBlock(64),
             nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1),  # H/16
             nn.GELU(),
             nn.Conv2d(64, motion_ch, kernel_size=3, stride=2, padding=1),  # H/32
         )
-        # Fast PixelShuffle decoder mapping v_hat [B, 32, H/32, W/32] -> [B, 2 + 12, H/4, W/4]
-        self.m_s = nn.Sequential(
+        # Motion synthesizer mapping v_hat [B, 32, H/32, W/32] -> H/16 feature `h16` (for free H/16 entropy context!) -> H/4
+        self.ms_stage1 = nn.Sequential(
             nn.Conv2d(motion_ch, 64 * 4, kernel_size=3, padding=1),
             nn.PixelShuffle(2),  # H/16
             nn.GELU(),
             DepthwiseResBlock(64),
+        )
+        self.ms_stage2 = nn.Sequential(
             nn.Conv2d(64, 48 * 4, kernel_size=1),
             nn.PixelShuffle(2),  # H/8
             nn.GELU(),
             nn.Conv2d(48, (2 + base_ch) * 4, kernel_size=3, padding=1),
             nn.PixelShuffle(2),  # H/4
         )
-        # Initialize flow output near 0 so step-0 warp starts at identity
-        nn.init.zeros_(self.m_s[-2].weight)
-        nn.init.zeros_(self.m_s[-2].bias)
+        nn.init.normal_(self.ms_stage2[-2].weight, mean=0.0, std=0.002)
+        nn.init.zeros_(self.ms_stage2[-2].bias)
         self.v_log_scale = nn.Parameter(torch.zeros(1, motion_ch, 1, 1))
 
-        # Fixed 1-call 5x5 stride-2 LeGall 5/3 filter bank (6.3x faster on GPU than 14 slice/cat ops!)
+        # Fixed 1-call 5x5 stride-2 LeGall 5/3 filter bank
         low = torch.tensor([-0.125, 0.25, 0.75, 0.25, -0.125], dtype=torch.float32)
         high = torch.tensor([0.0, 0.0, -0.5, 1.0, -0.5], dtype=torch.float32)
         w53 = torch.zeros(12, 3, 5, 5, dtype=torch.float32)
@@ -375,15 +426,9 @@ class QuantizedLatentMotionCodec(nn.Module):
         self.register_buffer("dwt53_weight", w53, persistent=False)
 
     _GRID_CACHE: Dict[Tuple[int, int, str, torch.dtype], Tuple[torch.Tensor, torch.Tensor]] = {}
-    _PAD_CACHE: Dict[Tuple[int, int, int, str, torch.dtype], torch.Tensor] = {}
 
     @staticmethod
     def warp_latent(y_ref: torch.Tensor, flow: torch.Tensor) -> torch.Tensor:
-        """
-        Hardware-accelerated bilinear sampler:
-        - Inference (no_grad): uses Metal/CUDA hardware texture unit via clamped [-1,1] F.grid_sample (1.18 ms @ 4K!)
-        - Training (requires_grad): uses pure-tensor differentiable gather (100% MPS backward-compatible).
-        """
         B, C, H, W = y_ref.shape
         device, dtype = y_ref.device, y_ref.dtype
         if not y_ref.requires_grad and not flow.requires_grad:
@@ -401,7 +446,6 @@ class QuantizedLatentMotionCodec(nn.Module):
             grid = torch.stack([nx, ny], dim=-1)
             if grid.shape[0] != B:
                 grid = grid.expand(B, H, W, 2)
-            # Clamping coordinates to [-1, 1] makes padding_mode="zeros" mathematically identical to "border"!
             return F.grid_sample(y_ref, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
 
         ys = torch.arange(H, device=device, dtype=dtype).view(1, H, 1).expand(B, H, W)
@@ -416,7 +460,6 @@ class QuantizedLatentMotionCodec(nn.Module):
 
         wx = (gx - x0.to(dtype)).unsqueeze(1)
         wy = (gy - y0.to(dtype)).unsqueeze(1)
-
         flat = y_ref.reshape(B, C, H * W)
 
         def gather_at(yy: torch.Tensor, xx: torch.Tensor) -> torch.Tensor:
@@ -436,7 +479,6 @@ class QuantizedLatentMotionCodec(nn.Module):
 
     @staticmethod
     def neutral_base_prior(shape: Tuple[int, ...], device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        """Neutral zero-mean prior for Level-2 wavelet base (0.5 DC luma on channel 0, 0 elsewhere)."""
         prior = torch.zeros(shape, device=device, dtype=dtype)
         prior[:, 0:1] = 0.5
         return prior
@@ -446,17 +488,30 @@ class QuantizedLatentMotionCodec(nn.Module):
         ref_d2 = F.avg_pool2d(ll1_ref_hat, 2, stride=2)
         fc_h8 = self.coarse_flow(torch.cat([curr_d2, ref_d2], dim=1))
         fc_h4 = F.interpolate(fc_h8, size=curr_d2.shape[-2:], mode="bilinear", align_corners=True) * 2.0
-        warped_d2 = self.warp_latent(ref_d2, fc_h4)
-        return self.m_a(torch.cat([curr_d2, warped_d2, curr_d2 - warped_d2, fc_h4], dim=1))
+        warped_coarse = self.warp_latent(ref_d2, fc_h4)
+        df_h4 = self.fine_flow(torch.cat([curr_d2, warped_coarse, curr_d2 - warped_coarse, fc_h4], dim=1))
+        f_fine = fc_h4 + df_h4
+        warped_fine = self.warp_latent(ref_d2, f_fine)
+        return self.m_a(torch.cat([curr_d2, warped_fine, curr_d2 - warped_fine, f_fine], dim=1))
 
-    def decode(
-        self, v_hat: torch.Tensor, ll1_ref_hat: torch.Tensor, dwt: LiftingDWT2D
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        raw = self.m_s(v_hat)
-        flow_q = raw[:, :2]  # displacement in H/4 pixel units
-        # +2.5 bias offset => sigmoid(2.5) = 0.924 at step 0 (prevents P-frame DC brightness collapse!)
+    def decode_stage1(self, v_hat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Fast H/32 -> H/16 motion stage emitting temporal entropy context (<0.3 ms at 4K)."""
+        h16 = self.ms_stage1(v_hat)
+        return h16, h16[:, : self.ent_ctx_ch]
+
+    def decode_flow_and_alpha(
+        self, h16: torch.Tensor, target_hw: Tuple[int, int]
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Lightweight H/16 -> H/4 flow + alpha head (runs before heavy H/2 grid_sample)."""
+        raw = self.ms_stage2(h16)
+        flow_half = F.interpolate(raw[:, :2], size=target_hw, mode="bilinear", align_corners=True) * 2.0
         alpha = torch.sigmoid(raw[:, 2:] + 2.5)
-        flow_half = F.interpolate(flow_q, size=ll1_ref_hat.shape[-2:], mode="bilinear", align_corners=True) * 2.0
+        return flow_half, alpha
+
+    def warp_and_dwt_base(
+        self, ll1_ref_hat: torch.Tensor, flow_half: torch.Tensor, alpha: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Heavy H/2 bilinear warp + 5x5 stride-2 5/3 DWT (pipelined directly before neural synthesis)."""
         ll1_warped = self.warp_latent(ll1_ref_hat, flow_half)
         lp = F.pad(ll1_warped, (2, 2, 2, 2), mode="replicate")
         w53 = self.dwt53_weight if self.dwt53_weight.dtype == ll1_warped.dtype else self.dwt53_weight.to(dtype=ll1_warped.dtype)
@@ -467,16 +522,36 @@ class QuantizedLatentMotionCodec(nn.Module):
         else:
             b_gray = self.neutral_base_prior(b_warp.shape, b_warp.device, b_warp.dtype)
             b_pred = alpha * b_warp + (1.0 - alpha) * b_gray
+        return b_pred, ll1_warped
+
+    def decode_stage2(
+        self, h16: torch.Tensor, ll1_ref_hat: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        flow_half, alpha = self.decode_flow_and_alpha(h16, ll1_ref_hat.shape[-2:])
+        b_pred, ll1_warped = self.warp_and_dwt_base(ll1_ref_hat, flow_half, alpha)
+        return b_pred, flow_half, ll1_warped, alpha
+
+    def decode_with_context(
+        self, v_hat: torch.Tensor, ll1_ref_hat: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        h16, temp_ent_ctx = self.decode_stage1(v_hat)
+        b_pred, flow_half, ll1_warped, alpha = self.decode_stage2(h16, ll1_ref_hat)
+        return b_pred, flow_half, ll1_warped, alpha, temp_ent_ctx
+
+    def decode(
+        self, v_hat: torch.Tensor, ll1_ref_hat: torch.Tensor, dwt: Optional[LiftingDWT2D] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        b_pred, flow_half, ll1_warped, _, _ = self.decode_with_context(v_hat, ll1_ref_hat)
         return b_pred, flow_half, ll1_warped
 
 
 # =====================================================================
-# 5. HYPERPRIOR & 2-PASS CHECKERBOARD CONTEXT ENTROPY MODEL
+# 5. CENTERED HYPERPRIOR & 3-WAVEFRONT SC-ChARM CONTEXT MODEL
 # =====================================================================
 class HyperpriorCodec(nn.Module):
-    """Hyper-analysis h_a and PixelShuffle hyper-synthesis h_s (H/16 <-> H/64)."""
+    """Centered Hyper-analysis h_a and PixelShuffle hyper-synthesis h_s (H/16 <-> H/64)."""
 
-    def __init__(self, latent_ch: int = 64, hyper_ch: int = 64):
+    def __init__(self, latent_ch: int = 96, hyper_ch: int = 64, out_ch: int = 144):
         super().__init__()
         self.h_a = nn.Sequential(
             nn.Conv2d(latent_ch, hyper_ch, kernel_size=3, padding=1),
@@ -489,35 +564,82 @@ class HyperpriorCodec(nn.Module):
             nn.Conv2d(hyper_ch, hyper_ch * 4, kernel_size=3, padding=1),
             nn.PixelShuffle(2),
             nn.LeakyReLU(0.2, inplace=True),
-            nn.Conv2d(hyper_ch, (latent_ch * 2) * 4, kernel_size=3, padding=1),
+            nn.Conv2d(hyper_ch, out_ch * 4, kernel_size=3, padding=1),
             nn.PixelShuffle(2),
         )
 
-    def encode(self, r_t: torch.Tensor) -> torch.Tensor:
-        return self.h_a(torch.abs(r_t))
+    def encode(self, r_scaled: torch.Tensor) -> torch.Tensor:
+        return self.h_a(r_scaled)
 
     def decode(self, z_hat: torch.Tensor) -> torch.Tensor:
         return self.h_s(z_hat)
 
 
-class CheckerboardContextModel(nn.Module):
-    """2-pass parallel spatial checkerboard context model (depthwise-separable 5x5 for real-time 4K 60fps)."""
+class SCCharmContextModel(nn.Module):
+    """
+    v1.4 3-Wavefront Dual-Slice Spatial-Channel Checkerboard Context Model (SC-ChARM).
+    Splits C=96 into Slice A (48 ch) and Slice B (48 ch):
+      - Wavefront 1 (25%): Slice A Even  <- conditioned on (phi, temp_ent_ctx)
+      - Wavefront 2 (50%): Slice A Odd   <- 5x5 spatial neighbors of Slice A Even + (phi, temp_ent_ctx)
+                           Slice B Even  <- co-located & 3x3 Slice A Even + (phi, temp_ent_ctx)
+                           (Fused into a SINGLE GPU pass and SINGLE C++ 8-stripe rANS decode!)
+      - Wavefront 3 (25%): Slice B Odd   <- full Slice A (even+odd) + 5x5 Slice B Even + (phi, temp_ent_ctx)
+    """
 
-    def __init__(self, latent_ch: int = 64):
+    def __init__(self, latent_ch: int = 96, phi_ch: int = 144, temp_ctx_ch: int = 48):
         super().__init__()
-        self.context_conv = nn.Sequential(
-            nn.Conv2d(latent_ch, latent_ch, kernel_size=5, padding=2, groups=latent_ch, bias=False),
-            nn.Conv2d(latent_ch, latent_ch * 2, kernel_size=1),
-        )
-        self.param_fusion = nn.Sequential(
-            nn.Conv2d(latent_ch * 4, latent_ch * 2, 1),
+        assert latent_ch % 2 == 0
+        self.latent_ch = latent_ch
+        self.half_ch = hc = latent_ch // 2
+        self.psi_ch = psi_ch = 128
+
+        self.prior_fuse = nn.Sequential(
+            nn.Conv2d(phi_ch + temp_ctx_ch, psi_ch, kernel_size=1),
             nn.GELU(),
-            nn.Conv2d(latent_ch * 2, latent_ch * 2, 1),
+        )
+        # Wavefront 1: Slice A Even conditioned directly on hyperprior `phi` (enables 100% GPU motion.decode overlap!)
+        self.wf1_head = nn.Sequential(
+            nn.Conv2d(phi_ch, psi_ch, kernel_size=1),
+            nn.GELU(),
+            nn.Conv2d(psi_ch, hc * 2, kernel_size=1),
+        )
+        # Wavefront 2: Slice A Odd (5x5 spatial from r_A_even) & Slice B Even (co-located 3x3 from r_A_even)
+        self.spatial_a = nn.Sequential(
+            nn.Conv2d(hc, hc, kernel_size=5, padding=2, groups=hc, bias=False),
+            nn.Conv2d(hc, hc * 2, kernel_size=1),
+        )
+        self.cross_b1 = nn.Sequential(
+            nn.Conv2d(hc, hc, kernel_size=3, padding=1, groups=hc, bias=False),
+            nn.Conv2d(hc, hc * 2, kernel_size=1),
+        )
+        self.wf2_a_head = nn.Sequential(
+            nn.Conv2d(psi_ch + hc * 2, psi_ch, kernel_size=1),
+            nn.GELU(),
+            nn.Conv2d(psi_ch, hc * 2, kernel_size=1),
+        )
+        self.wf2_b_head = nn.Sequential(
+            nn.Conv2d(psi_ch + hc * 2, psi_ch, kernel_size=1),
+            nn.GELU(),
+            nn.Conv2d(psi_ch, hc * 2, kernel_size=1),
+        )
+        # Wavefront 3: Slice B Odd (5x5 spatial from r_B_even + co-located 3x3 from full r_A)
+        self.spatial_b = nn.Sequential(
+            nn.Conv2d(hc, hc, kernel_size=5, padding=2, groups=hc, bias=False),
+            nn.Conv2d(hc, hc * 2, kernel_size=1),
+        )
+        self.cross_b2 = nn.Sequential(
+            nn.Conv2d(hc, hc, kernel_size=3, padding=1, groups=hc, bias=False),
+            nn.Conv2d(hc, hc * 2, kernel_size=1),
+        )
+        self.wf3_b_head = nn.Sequential(
+            nn.Conv2d(psi_ch + hc * 4, psi_ch, kernel_size=1),
+            nn.GELU(),
+            nn.Conv2d(psi_ch, hc * 2, kernel_size=1),
         )
         self._mask_cache: Dict[Tuple[int, int, str, torch.dtype], Tuple[torch.Tensor, torch.Tensor]] = {}
 
     def get_checkerboard_mask(
-        self, shape: Tuple[int, ...], device: torch.device, dtype: torch.dtype = torch.float32
+        self, shape: Tuple[int, ...], device: torch.device, dtype: torch.dtype
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         _, _, H, W = shape
         key = (H, W, str(device), dtype)
@@ -526,34 +648,149 @@ class CheckerboardContextModel(nn.Module):
             return cached
         y_idx = torch.arange(H, device=device).view(1, 1, H, 1)
         x_idx = torch.arange(W, device=device).view(1, 1, 1, W)
-        anchor_mask = ((y_idx + x_idx) % 2 == 0).to(dtype)
-        pair = (anchor_mask, 1.0 - anchor_mask)
+        even_mask = ((y_idx + x_idx) % 2 == 0).to(dtype)
+        pair = (even_mask, 1.0 - even_mask)
         if len(self._mask_cache) < 16:
             self._mask_cache[key] = pair
         return pair
 
-    def predict_anchors(self, phi: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        zero_ctx = torch.zeros_like(phi)
-        params = self.param_fusion(torch.cat([phi, zero_ctx], dim=1))
-        mu, log_sigma = params.chunk(2, dim=1)
-        sigma = torch.exp(torch.clamp(log_sigma, min=-2.2, max=3.6))
-        return mu, sigma
+    @staticmethod
+    def _split_params(raw: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        mu, log_s = raw.chunk(2, dim=1)
+        return mu, torch.exp(torch.clamp(log_s, min=-2.2, max=3.6))
 
-    def predict_non_anchors(self, r_anchor_hat: torch.Tensor, phi: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        anchor_mask, _ = self.get_checkerboard_mask(r_anchor_hat.shape, r_anchor_hat.device, r_anchor_hat.dtype)
-        spatial_ctx = self.context_conv(r_anchor_hat * anchor_mask)
-        params = self.param_fusion(torch.cat([phi, spatial_ctx], dim=1))
-        mu, log_sigma = params.chunk(2, dim=1)
-        sigma = torch.exp(torch.clamp(log_sigma, min=-2.2, max=3.6))
-        return mu, sigma
+    def fuse_prior(self, phi: torch.Tensor, temp_ent_ctx: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if temp_ent_ctx is None:
+            B, _, H, W = phi.shape
+            temp_ent_ctx = torch.zeros((B, 48, H, W), device=phi.device, dtype=phi.dtype)
+        return self.prior_fuse(torch.cat([phi, temp_ent_ctx], dim=1))
 
-    def forward(self, r_hat: torch.Tensor, phi: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        anchor_mask, non_anchor_mask = self.get_checkerboard_mask(r_hat.shape, r_hat.device, r_hat.dtype)
-        mu1, sigma1 = self.predict_anchors(phi)
-        mu2, sigma2 = self.predict_non_anchors(r_hat, phi)
-        mu = mu1 * anchor_mask + mu2 * non_anchor_mask
-        sigma = sigma1 * anchor_mask + sigma2 * non_anchor_mask
-        return mu, sigma
+    def predict_wf1(self, phi: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self._split_params(self.wf1_head(phi))
+
+    def predict_wf1_idx(self, phi: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        mu, log_s = self.wf1_head(phi).chunk(2, dim=1)
+        return mu, log_sigmas_to_scale_indices_torch(log_s)
+
+    def _get_eval_wf2_fused(self, device: torch.device, dtype: torch.dtype):
+        ver_key = (
+            str(device),
+            dtype,
+            self.spatial_a[0].weight._version,
+            self.spatial_a[1].weight._version,
+            self.cross_b1[0].weight._version,
+            self.cross_b1[1].weight._version,
+            self.wf2_a_head[0].weight._version,
+            self.wf2_a_head[2].weight._version,
+            self.wf2_b_head[0].weight._version,
+            self.wf2_b_head[2].weight._version,
+        )
+        cached = getattr(self, "_wf2_fused_cache", None)
+        if cached is not None and cached[0] == ver_key:
+            return cached[1]
+
+        hc = self.half_ch
+        psi_ch = self.psi_ch
+        w_sa0 = self.spatial_a[0].weight
+        w_cb0_5x5 = F.pad(self.cross_b1[0].weight, (1, 1, 1, 1))
+        w_dw = torch.stack([w_sa0, w_cb0_5x5], dim=1).reshape(2 * hc, 1, 5, 5).contiguous()
+
+        w_pw = torch.zeros((4 * hc, 2 * hc, 1, 1), device=device, dtype=dtype)
+        w_pw[: 2 * hc, 0::2] = self.spatial_a[1].weight
+        w_pw[2 * hc :, 1::2] = self.cross_b1[1].weight
+        b_pw = torch.cat([self.spatial_a[1].bias, self.cross_b1[1].bias], dim=0).contiguous()
+
+        w_h0 = torch.zeros((2 * psi_ch, psi_ch + 4 * hc, 1, 1), device=device, dtype=dtype)
+        w_h0[:psi_ch, :psi_ch] = self.wf2_a_head[0].weight[:, :psi_ch]
+        w_h0[:psi_ch, psi_ch : psi_ch + 2 * hc] = self.wf2_a_head[0].weight[:, psi_ch:]
+        w_h0[psi_ch:, :psi_ch] = self.wf2_b_head[0].weight[:, :psi_ch]
+        w_h0[psi_ch:, psi_ch + 2 * hc :] = self.wf2_b_head[0].weight[:, psi_ch:]
+        b_h0 = torch.cat([self.wf2_a_head[0].bias, self.wf2_b_head[0].bias], dim=0).contiguous()
+
+        w_h2 = torch.zeros((4 * hc, 2 * psi_ch, 1, 1), device=device, dtype=dtype)
+        w_h2[0:hc, :psi_ch] = self.wf2_a_head[2].weight[0:hc]
+        w_h2[hc : 2 * hc, psi_ch:] = self.wf2_b_head[2].weight[0:hc]
+        w_h2[2 * hc : 3 * hc, :psi_ch] = self.wf2_a_head[2].weight[hc : 2 * hc]
+        w_h2[3 * hc : 4 * hc, psi_ch:] = self.wf2_b_head[2].weight[hc : 2 * hc]
+        b_h2 = torch.cat(
+            [
+                self.wf2_a_head[2].bias[0:hc],
+                self.wf2_b_head[2].bias[0:hc],
+                self.wf2_a_head[2].bias[hc : 2 * hc],
+                self.wf2_b_head[2].bias[hc : 2 * hc],
+            ],
+            dim=0,
+        ).contiguous()
+
+        pack = (w_dw, w_pw, b_pw, w_h0, b_h0, w_h2, b_h2)
+        self._wf2_fused_cache = (ver_key, pack)
+        return pack
+
+    def predict_wf2(
+        self, r_a_even_masked: torch.Tensor, psi: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx_a = self.spatial_a(r_a_even_masked)
+        ctx_b1 = self.cross_b1(r_a_even_masked)
+        mu_a2, sig_a2 = self._split_params(self.wf2_a_head(torch.cat([psi, ctx_a], dim=1)))
+        mu_b1, sig_b1 = self._split_params(self.wf2_b_head(torch.cat([psi, ctx_b1], dim=1)))
+        return mu_a2, sig_a2, mu_b1, sig_b1
+
+    def predict_wf2_idx(
+        self, r_a_even_masked: torch.Tensor, psi: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hc = self.half_ch
+        w_dw, w_pw, b_pw, w_h0, b_h0, w_h2, b_h2 = self._get_eval_wf2_fused(
+            r_a_even_masked.device, r_a_even_masked.dtype
+        )
+        h_dw = F.conv2d(r_a_even_masked, w_dw, padding=2, groups=hc)
+        ctx_ab = F.conv2d(h_dw, w_pw, b_pw)
+        h0 = F.gelu(F.conv2d(torch.cat([psi, ctx_ab], dim=1), w_h0, b_h0))
+        out = F.conv2d(h0, w_h2, b_h2)
+        return out[:, 0:hc], out[:, hc : 2 * hc], log_sigmas_to_scale_indices_torch(out[:, 2 * hc :])
+
+    def predict_wf3(
+        self, r_a_full: torch.Tensor, r_b_even_masked: torch.Tensor, psi: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        ctx_b_sp = self.spatial_b(r_b_even_masked)
+        ctx_b_ch = self.cross_b2(r_a_full)
+        return self._split_params(self.wf3_b_head(torch.cat([psi, ctx_b_sp, ctx_b_ch], dim=1)))
+
+    def _get_eval_wf3_fused(self, device: torch.device, dtype: torch.dtype):
+        ver_key = (
+            str(device),
+            dtype,
+            self.spatial_b[0].weight._version,
+            self.spatial_b[1].weight._version,
+            self.cross_b2[0].weight._version,
+            self.cross_b2[1].weight._version,
+        )
+        cached = getattr(self, "_wf3_fused_cache", None)
+        if cached is not None and cached[0] == ver_key:
+            return cached[1]
+
+        hc = self.half_ch
+        w_sb0 = self.spatial_b[0].weight
+        w_cb2_5x5 = F.pad(self.cross_b2[0].weight, (1, 1, 1, 1))
+        w_dw = torch.cat([w_sb0, w_cb2_5x5], dim=0).contiguous()
+
+        w_pw = torch.zeros((4 * hc, 2 * hc, 1, 1), device=device, dtype=dtype)
+        w_pw[: 2 * hc, :hc] = self.spatial_b[1].weight
+        w_pw[2 * hc :, hc:] = self.cross_b2[1].weight
+        b_pw = torch.cat([self.spatial_b[1].bias, self.cross_b2[1].bias], dim=0).contiguous()
+
+        pack = (w_dw, w_pw, b_pw)
+        self._wf3_fused_cache = (ver_key, pack)
+        return pack
+
+    def predict_wf3_idx(
+        self, r_a_full: torch.Tensor, r_b_even_masked: torch.Tensor, psi: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        hc = self.half_ch
+        w_dw, w_pw, b_pw = self._get_eval_wf3_fused(r_a_full.device, r_a_full.dtype)
+        h_dw = F.conv2d(torch.cat([r_b_even_masked, r_a_full], dim=1), w_dw, padding=2, groups=2 * hc)
+        ctx_b = F.conv2d(h_dw, w_pw, b_pw)
+        mu, log_s = self.wf3_b_head(torch.cat([psi, ctx_b], dim=1)).chunk(2, dim=1)
+        return mu, log_sigmas_to_scale_indices_torch(log_s)
 
 
 # =====================================================================
@@ -578,10 +815,6 @@ def _sign_mask_bits(key: bytes, tag: bytes, frame_id: int, count: int) -> np.nda
 
 
 def encrypt_hyperprior_symbols(z_int: np.ndarray, k_enc: bytes, frame_id: int) -> np.ndarray:
-    """
-    v1.3 Cryptographic SHAKE-256 Fisher-Yates Measure-Preserving Bijection on z_int [C, H, W]:
-    Full log2((HW)!) permutation keyspace per channel + non-zero sign flip => 0.000% rANS overhead.
-    """
     if hyperprior_encrypt_native is not None and len(k_enc) >= 32:
         return hyperprior_encrypt_native(z_int, k_enc[:32], frame_id)
     C, H, W = z_int.shape
@@ -601,7 +834,6 @@ def encrypt_hyperprior_symbols(z_int: np.ndarray, k_enc: bytes, frame_id: int) -
 
 
 def decrypt_hyperprior_symbols(z_enc: np.ndarray, k_enc: bytes, frame_id: int) -> np.ndarray:
-    """Exact inverse of encrypt_hyperprior_symbols (< 0.15 ms in C++17 at 4K)."""
     if hyperprior_decrypt_native is not None and len(k_enc) >= 32:
         return hyperprior_decrypt_native(z_enc, k_enc[:32], frame_id)
     C, H, W = z_enc.shape
@@ -623,10 +855,6 @@ def decrypt_hyperprior_symbols(z_enc: np.ndarray, k_enc: bytes, frame_id: int) -
 def xor_sign_dc_residuals(
     r_int: np.ndarray, k_enc: bytes, frame_id: int, protected_channels: Optional[int] = None
 ) -> np.ndarray:
-    """
-    Involution (encrypt == decrypt): flips signs of quantized centered residuals across
-    all channels by default (or `protected_channels` when specified). 0.000 bits rANS overhead.
-    """
     out = r_int.copy()
     k = out.shape[0] if protected_channels is None else min(protected_channels, out.shape[0])
     dc = out[:k]
@@ -636,7 +864,7 @@ def xor_sign_dc_residuals(
 
 
 # =====================================================================
-# 7. CHROMA-AWARE LEVEL-1 DETAIL SUBBAND QUANTIZER (4K/8K + STC CARRIER)
+# 7. CHROMA-AWARE & 4:2:0 LEVEL-1 DETAIL SUBBAND QUANTIZER
 # =====================================================================
 def quantize_detail_subbands(
     LH1: torch.Tensor,
@@ -645,9 +873,14 @@ def quantize_detail_subbands(
     step: float,
     deadzone: float = 0.55,
     chroma_scale: float = 2.0,
+    luma_only_420: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Chroma-aware dead-zone scalar quantization of Level-1 wavelet detail subbands."""
-    c_vec = torch.tensor([1.0, chroma_scale, chroma_scale], device=LH1.device, dtype=LH1.dtype).view(1, 3, 1, 1)
+    """Dead-zone scalar quantization of Level-1 wavelet detail subbands (supports 4:2:0 luma-only mode)."""
+    if luma_only_420:
+        LH1, HL1, HH1 = LH1[:, 0:1], HL1[:, 0:1], HH1[:, 0:1]
+        c_vec = 1.0
+    else:
+        c_vec = torch.tensor([1.0, chroma_scale, chroma_scale], device=LH1.device, dtype=LH1.dtype).view(1, 3, 1, 1)
 
     def q_band(band: torch.Tensor, band_step: float) -> torch.Tensor:
         w = band / (band_step * c_vec)
@@ -664,29 +897,76 @@ def dequantize_detail_subbands(
     step: float,
     chroma_scale: float = 2.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if qLH1.shape[1] == 1:
+        z_cbcr = torch.zeros((qLH1.shape[0], 2, qLH1.shape[2], qLH1.shape[3]), device=qLH1.device, dtype=qLH1.dtype)
+        return (
+            torch.cat([qLH1 * step, z_cbcr], dim=1),
+            torch.cat([qHL1 * step, z_cbcr], dim=1),
+            torch.cat([qHH1 * (step * 1.35), z_cbcr], dim=1),
+        )
     c_vec = torch.tensor([1.0, chroma_scale, chroma_scale], device=qLH1.device, dtype=qLH1.dtype).view(1, 3, 1, 1)
     return qLH1 * (step * c_vec), qHL1 * (step * c_vec), qHH1 * (step * 1.35 * c_vec)
 
 
 # =====================================================================
-# 8. COMPLETE RESOA-V1 (RV1) v1.3 CODEC MODULE
+# 8. COMPLETE RESOA-V1 (RV1) v1.4 UNIFIED VARIABLE-RATE CODEC MODULE
 # =====================================================================
 class ResoaV1Codec(nn.Module):
-    """Complete Resoa-V1 v1.3 codec combining 2-level lifting DWT, H/16 asymmetric neural base,
-    phase-coherent LL1 wavelet motion prediction, 2-pass checkerboard rANS, and chroma-aware detail coding."""
+    """
+    Complete Resoa-V1 v1.4 Unified Variable-Rate Codec:
+    - 2-level LeGall 5/3 lifting DWT
+    - 96-channel H/16 latent + 71,824-param (143.6 KB FP16) WebGPU-ready synthesis decoder
+    - Phase-coherent 2-scale LL1 motion + temporal entropy context conditioning
+    - 3-wavefront SC-ChARM spatial-channel context model + centered hyperprior
+    - Continuous variable-rate log-linear gain banks across q_level in [0.0, 3.0]
+    """
 
-    def __init__(self, latent_ch: int = 64, hyper_ch: int = 64, motion_ch: int = 32):
+    def __init__(self, latent_ch: int = 96, hyper_ch: int = 64, motion_ch: int = 32):
         super().__init__()
         self.latent_ch = latent_ch
         self.hyper_ch = hyper_ch
         self.motion_ch = motion_ch
+        self.default_q_level: float = 2.0
+
         self.dwt = LiftingDWT2D()
-        self.encoder = AnalysisEncoder(in_ch=12, latent_ch=latent_ch)
-        self.motion = QuantizedLatentMotionCodec(base_ch=12, motion_ch=motion_ch)
-        self.hyper = HyperpriorCodec(latent_ch=latent_ch, hyper_ch=hyper_ch)
-        self.context = CheckerboardContextModel(latent_ch=latent_ch)
+        self.encoder = AnalysisEncoder(in_ch=36, latent_ch=latent_ch)
+        self.motion = QuantizedLatentMotionCodec(base_ch=12, motion_ch=motion_ch, ent_ctx_ch=48)
+        self.hyper = HyperpriorCodec(latent_ch=latent_ch, hyper_ch=hyper_ch, out_ch=144)
+        self.context = SCCharmContextModel(latent_ch=latent_ch, phi_ch=144, temp_ctx_ch=48)
         self.decoder = LightweightSynthesisDecoder(latent_ch=latent_ch, out_ch=12)
+
+        self.z_mean = nn.Parameter(torch.zeros(1, hyper_ch, 1, 1))
         self.z_log_scale = nn.Parameter(torch.zeros(1, hyper_ch, 1, 1))
+
+        # Continuous variable-rate log-gain banks for 4 anchor points q in {0, 1, 2, 3}
+        init_r_scales = torch.log(torch.tensor([0.50, 0.78, 1.18, 1.75], dtype=torch.float32)).view(4, 1, 1, 1)
+        self.log_gain_enc = nn.Parameter(init_r_scales.repeat(1, latent_ch, 1, 1))
+        self.log_gain_dec = nn.Parameter((-init_r_scales).repeat(1, latent_ch, 1, 1))
+
+        init_v_scales = torch.log(torch.tensor([0.70, 0.90, 1.12, 1.38], dtype=torch.float32)).view(4, 1, 1, 1)
+        self.log_gain_v_enc = nn.Parameter(init_v_scales.repeat(1, motion_ch, 1, 1))
+        self.log_gain_v_dec = nn.Parameter((-init_v_scales).repeat(1, motion_ch, 1, 1))
+
+    def _interp_log_gain(self, bank: torch.Tensor, q_level: float) -> torch.Tensor:
+        q = max(0.0, min(3.0, float(q_level)))
+        i0 = min(int(math.floor(q)), 2)
+        i1 = i0 + 1
+        w = q - float(i0)
+        if w <= 1e-6:
+            lg = bank[i0 : i0 + 1]
+        elif w >= 1.0 - 1e-6:
+            lg = bank[i1 : i1 + 1]
+        else:
+            lg = (1.0 - w) * bank[i0 : i0 + 1] + w * bank[i1 : i1 + 1]
+        return torch.exp(torch.clamp(lg, min=-2.5, max=2.5))
+
+    def get_rate_gains(self, q_level: Optional[float] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+        qv = self.default_q_level if q_level is None else q_level
+        return self._interp_log_gain(self.log_gain_enc, qv), self._interp_log_gain(self.log_gain_dec, qv)
+
+    def get_motion_gains(self, q_level: Optional[float] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+        qv = self.default_q_level if q_level is None else q_level
+        return self._interp_log_gain(self.log_gain_v_enc, qv), self._interp_log_gain(self.log_gain_v_dec, qv)
 
     @staticmethod
     def gaussian_likelihood(x: torch.Tensor, mu: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
@@ -707,12 +987,13 @@ class ResoaV1Codec(nn.Module):
         ll1_ref_hat: Optional[torch.Tensor] = None,
         detail_step: Optional[float] = None,
         y_ref_hat: Optional[torch.Tensor] = None,
+        q_level: Optional[float] = None,
     ) -> Dict[str, torch.Tensor]:
-        """
-        Differentiable forward pass for training & evaluation.
-        Accepts `ll1_ref_hat` [B, 3, H_p/2, W_p/2] for phase-coherent P-frame wavelet motion prediction
-        (or reconstructs `ll1_ref_hat` if legacy `y_ref_hat` is supplied).
-        """
+        """Differentiable forward pass for training & evaluation at continuous quality `q_level` in [0.0, 3.0]."""
+        qv = self.default_q_level if q_level is None else float(q_level)
+        g_enc, g_dec = self.get_rate_gains(qv)
+        gv_enc, gv_dec = self.get_motion_gains(qv)
+
         ycbcr_raw = rgb_to_ycbcr(rgb_t)
         ycbcr, orig_hw = pad_to_multiple(ycbcr_raw, 128)
         B = ycbcr.shape[0]
@@ -728,68 +1009,92 @@ class ResoaV1Codec(nn.Module):
             b_ref_rec = b_gray_ref + self.decoder(y_ref_hat)
             ll1_ref_hat = self.dwt.inverse(*b_ref_rec.chunk(4, dim=1))
 
-        # 2. Phase-Coherent Wavelet-Base Inter Prediction or Neutral Intra Prior
+        # 2. Phase-Coherent 2-Scale Wavelet Inter Prediction + Temporal Context
         bpp_m = torch.zeros((), device=rgb_t.device)
         if ll1_ref_hat is None:
             b_pred = self.motion.neutral_base_prior(b_t.shape, b_t.device, b_t.dtype)
+            alpha = torch.zeros_like(b_t)
+            temp_ent_ctx = None
             flow = torch.zeros((B, 2, LL1.shape[2], LL1.shape[3]), device=rgb_t.device, dtype=rgb_t.dtype)
             ll1_warped = LL1.detach()
         else:
-            v_t = self.motion.encode(LL1, ll1_ref_hat)
-            v_hat = v_t + torch.empty_like(v_t).uniform_(-0.5, 0.5) if self.training else torch.round(v_t)
+            v_raw = self.motion.encode(LL1, ll1_ref_hat) * gv_enc
+            v_noisy = v_raw + torch.empty_like(v_raw).uniform_(-0.5, 0.5) if self.training else torch.round(v_raw)
+            v_hat_ste = self.ste_round(v_raw) if self.training else v_noisy
             v_scale = torch.exp(torch.clamp(self.motion.v_log_scale, min=-2.2, max=3.6))
-            p_v = self.gaussian_likelihood(v_hat, torch.zeros_like(v_hat), v_scale)
+            p_v = self.gaussian_likelihood(v_noisy, torch.zeros_like(v_noisy), v_scale)
             bpp_m = -torch.sum(torch.log2(p_v)) / num_pixels
-            b_pred, flow, ll1_warped = self.motion.decode(v_hat, ll1_ref_hat, self.dwt)
+            b_pred, flow, ll1_warped, alpha, temp_ent_ctx = self.motion.decode_with_context(
+                v_hat_ste * gv_dec, ll1_ref_hat
+            )
 
-        # 3. Analysis Transform on Zero-Centered Wavelet Base Residual
-        b_res = b_t - b_pred
-        r_t = self.encoder(b_res)
+        # 3. Conditional Analysis Transform + Variable-Rate Gain Scaling
+        x_cond = torch.cat([b_t - b_pred, b_t * (1.0 - alpha), b_pred], dim=1)
+        r_scaled = self.encoder(x_cond) * g_enc
 
-        # 4. Hyperprior
-        z_t = self.hyper.encode(r_t)
-        z_hat = z_t + torch.empty_like(z_t).uniform_(-0.5, 0.5) if self.training else torch.round(z_t)
-        phi = self.hyper.decode(z_hat)
+        # 4. Centered Zero-Mean Hyperprior
+        z_raw = self.hyper.encode(r_scaled) - self.z_mean
+        z_noisy = z_raw + torch.empty_like(z_raw).uniform_(-0.5, 0.5) if self.training else torch.round(z_raw)
+        z_bar_ste = self.ste_round(z_raw) if self.training else z_noisy
+        phi = self.hyper.decode(z_bar_ste + self.z_mean)
+        psi = self.context.fuse_prior(phi, temp_ent_ctx)
 
-        # 5. 2-Pass Checkerboard Context Model
-        if self.training:
-            r_noisy = r_t + torch.empty_like(r_t).uniform_(-0.5, 0.5)
-            mu, sigma = self.context(r_noisy, phi)
-            r_hat_out = self.ste_round(r_t - mu) + mu
-            p_r = self.gaussian_likelihood(r_noisy, mu, sigma)
-        else:
-            anchor_mask, non_anchor_mask = self.context.get_checkerboard_mask(r_t.shape, r_t.device, r_t.dtype)
-            mu1, sigma1 = self.context.predict_anchors(phi)
-            r_hat_1 = torch.round(r_t - mu1) + mu1
-            mu2, sigma2 = self.context.predict_non_anchors(r_hat_1, phi)
-            r_hat_2 = torch.round(r_t - mu2) + mu2
-            mu = mu1 * anchor_mask + mu2 * non_anchor_mask
-            sigma = sigma1 * anchor_mask + sigma2 * non_anchor_mask
-            r_hat_out = r_hat_1 * anchor_mask + r_hat_2 * non_anchor_mask
-            p_r = self.gaussian_likelihood(r_hat_out, mu, sigma)
+        # 5. Exact 3-Wavefront SC-ChARM Context Model (Zero Train/Test Conditioning Mismatch!)
+        hc = self.latent_ch // 2
+        r_a = r_scaled[:, :hc]
+        r_b = r_scaled[:, hc:]
+        even_mask, odd_mask = self.context.get_checkerboard_mask(r_a.shape, r_a.device, r_a.dtype)
 
+        # Wavefront 1: Slice A Even (conditioned on phi)
+        mu_a1, sig_a1 = self.context.predict_wf1(phi)
+        ra1_hat = (self.ste_round(r_a - mu_a1) + mu_a1) if self.training else (torch.round(r_a - mu_a1) + mu_a1)
+        ra_even_masked = ra1_hat * even_mask
+
+        # Wavefront 2: Slice A Odd + Slice B Even
+        mu_a2, sig_a2, mu_b1, sig_b1 = self.context.predict_wf2(ra_even_masked, psi)
+        ra2_hat = (self.ste_round(r_a - mu_a2) + mu_a2) if self.training else (torch.round(r_a - mu_a2) + mu_a2)
+        rb1_hat = (self.ste_round(r_b - mu_b1) + mu_b1) if self.training else (torch.round(r_b - mu_b1) + mu_b1)
+        ra_full_hat = ra_even_masked + ra2_hat * odd_mask
+        rb_even_masked = rb1_hat * even_mask
+
+        # Wavefront 3: Slice B Odd
+        mu_b2, sig_b2 = self.context.predict_wf3(ra_full_hat, rb_even_masked, psi)
+        rb2_hat = (self.ste_round(r_b - mu_b2) + mu_b2) if self.training else (torch.round(r_b - mu_b2) + mu_b2)
+        rb_full_hat = rb_even_masked + rb2_hat * odd_mask
+
+        mu_full = torch.cat([mu_a1 * even_mask + mu_a2 * odd_mask, mu_b1 * even_mask + mu_b2 * odd_mask], dim=1)
+        sig_full = torch.cat([sig_a1 * even_mask + sig_a2 * odd_mask, sig_b1 * even_mask + sig_b2 * odd_mask], dim=1)
+        r_hat_scaled = torch.cat([ra_full_hat, rb_full_hat], dim=1)
+
+        r_eval = (r_scaled + torch.empty_like(r_scaled).uniform_(-0.5, 0.5)) if self.training else r_hat_scaled
+        p_r = self.gaussian_likelihood(r_eval, mu_full, sig_full)
         z_scale = torch.exp(torch.clamp(self.z_log_scale, min=-2.2, max=3.6))
-        p_z = self.gaussian_likelihood(z_hat, torch.zeros_like(z_hat), z_scale)
+        p_z = self.gaussian_likelihood(z_noisy, torch.zeros_like(z_noisy), z_scale)
 
         bpp_r = -torch.sum(torch.log2(p_r)) / num_pixels
         bpp_z = -torch.sum(torch.log2(p_z)) / num_pixels
         total_bpp = bpp_r + bpp_z + bpp_m
 
-        # 6. Lightweight Synthesis & 2-Level Inverse DWT
-        b_hat = b_pred + self.decoder(r_hat_out)
+        # 6. Inverse Variable-Rate Gain + Lightweight Synthesis & 2-Level Inverse DWT
+        r_hat_unscaled = r_hat_scaled * g_dec
+        b_hat = b_pred + self.decoder(r_hat_unscaled)
         LL2_h, LH2_h, HL2_h, HH2_h = b_hat.chunk(4, dim=1)
         LL1_h = self.dwt.inverse(LL2_h, LH2_h, HL2_h, HH2_h)
 
         if detail_step is not None and detail_step > 0.0:
-            qLH1, qHL1, qHH1 = quantize_detail_subbands(LH1, HL1, HH1, detail_step)
+            qLH1, qHL1, qHH1 = quantize_detail_subbands(LH1, HL1, HH1, detail_step, luma_only_420=True)
             LH1_h, HL1_h, HH1_h = dequantize_detail_subbands(qLH1, qHL1, qHH1, detail_step)
         else:
-            # During base training, pass true detail with detached gradient OR zero detail?
-            # Passing true detail into full_rgb_With_GT_detail backpropagates exact biorthogonal 5/3 synthesis
-            # weights into LL1_h without blurring high-frequency boundaries!
-            LH1_h = LH1.detach() if self.training else torch.zeros_like(LH1)
-            HL1_h = HL1.detach() if self.training else torch.zeros_like(HL1)
-            HH1_h = HH1.detach() if self.training else torch.zeros_like(HH1)
+            # During base training, pass detached luma GT detail (4:2:0) for exact biorthogonal full-res RGB gradients
+            if self.training:
+                z_c = torch.zeros_like(LH1[:, 1:])
+                LH1_h = torch.cat([LH1[:, 0:1].detach(), z_c], dim=1)
+                HL1_h = torch.cat([HL1[:, 0:1].detach(), z_c], dim=1)
+                HH1_h = torch.cat([HH1[:, 0:1].detach(), z_c], dim=1)
+            else:
+                LH1_h = torch.zeros_like(LH1)
+                HL1_h = torch.zeros_like(HL1)
+                HH1_h = torch.zeros_like(HH1)
 
         ycbcr_hat = self.dwt.inverse(LL1_h, LH1_h, HL1_h, HH1_h)
         rgb_hat = torch.clamp(ycbcr_to_rgb(unpad_frame(ycbcr_hat, orig_hw)), 0.0, 1.0)
@@ -805,7 +1110,7 @@ class ResoaV1Codec(nn.Module):
             "ll1_warped": ll1_warped,
             "ll1_rgb_hat": ll1_rgb_hat,
             "ll1_rgb_gt": ll1_rgb_gt,
-            "y_hat": r_hat_out,
+            "y_hat": r_hat_unscaled,
             "bpp": total_bpp,
             "bpp_r": bpp_r,
             "bpp_z": bpp_z,

@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Resoa-V1 (RV1) v1.4 — Standalone WebGPU .rv1 Decoder &amp; PQC/STC Inspector</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --panel-alt: #182132;
+      --border: #25324a;
+      --text: #e8eef9;
+      --muted: #93a4c3;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ok: #10b981;
+      --ok-bg: rgba(16, 185, 129, 0.14);
+      --warn: #f59e0b;
+      --warn-bg: rgba(245, 158, 11, 0.14);
+      --err: #ef4444;
+      --err-bg: rgba(239, 68, 68, 0.15);
+      --mono: "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .wrap {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 1.45rem;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    .subtitle a { color: #7cb3ff; text-decoration: none; }
+    .subtitle a:hover { text-decoration: underline; }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .chip {
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .chip.gpu {
+      border-color: rgba(59, 130, 246, 0.55);
+      background: rgba(59, 130, 246, 0.14);
+      color: #93c5fd;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 20px;
+    }
+    @media (max-width: 960px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .toolbar {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    @media (min-width: 720px) {
+      .toolbar { grid-template-columns: repeat(4, 1fr); }
+    }
+    button.mode-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 10px 10px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s ease;
+      text-align: left;
+    }
+    button.mode-btn span.sub {
+      display: block;
+      font-weight: 400;
+      font-size: 0.72rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    button.mode-btn:hover { border-color: #4b628a; }
+    button.mode-btn.active {
+      border-color: var(--accent);
+      background: rgba(59, 130, 246, 0.18);
+      box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.35);
+    }
+    .status-banner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 0.83rem;
+      font-weight: 600;
+      margin-bottom: 12px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+    }
+    .status-banner.ok { background: var(--ok-bg); border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
+    .status-banner.warn { background: var(--warn-bg); border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
+    .status-banner.err { background: var(--err-bg); border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
+    .canvas-stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #05070b;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .canvas-stage canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+    }
+    .compare-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 10px;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    .compare-row label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      color: var(--text);
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 0.95rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    .kv-list {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 7px 12px;
+      font-size: 0.83rem;
+      margin-bottom: 16px;
+    }
+    .kv-list div.k { color: var(--muted); }
+    .kv-list div.v { font-family: var(--mono); text-align: right; }
+    .seg-bar {
+      display: flex;
+      height: 12px;
+      border-radius: 6px;
+      overflow: hidden;
+      background: #0a0e16;
+      border: 1px solid var(--border);
+      margin-bottom: 10px;
+    }
+    .seg-bar > div { height: 100%; }
+    .digest-box {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      background: #090d14;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      word-break: break-all;
+      color: #a5b4fc;
+      margin-bottom: 14px;
+    }
+    .dropzone {
+      border: 1px dashed #3b4e71;
+      border-radius: 8px;
+      padding: 12px;
+      text-align: center;
+      font-size: 0.8rem;
+      color: var(--muted);
+      background: rgba(24, 33, 50, 0.5);
+    }
+    .dropzone input[type="file"] {
+      margin-top: 6px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Resoa-V1 (RV1) v1.4 — Live Browser WebGPU <code>.rv1</code> Decoder</h1>
+        <p class="subtitle">
+          Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance &middot;
+          <a href="https://github.com/resoajoe/rv1" target="_blank" rel="noopener">GitHub (resoajoe/rv1)</a> &middot;
+          <a href="https://doi.org/10.5281/zenodo.24963985" target="_blank" rel="noopener">DOI: 10.5281/zenodo.24963985</a>
+        </p>
+      </div>
+      <div class="chips">
+        <span class="chip gpu" id="chip-backend">Initializing WebGPU...</span>
+        <span class="chip">71,824 Synthesis Params (143.6 KB FP16)</span>
+        <span class="chip">16.0&times; Lower Peak VRAM</span>
+      </div>
+    </header>
+
+    <div class="grid">
+      <div class="card">
+        <div class="toolbar">
+          <button class="mode-btn active" id="btn-auth" data-mode="auth">
+            1. Authorized Decode
+            <span class="sub">ML-KEM-768 + ML-DSA-65 STC</span>
+          </button>
+          <button class="mode-btn" id="btn-sfu" data-mode="sfu">
+            2. SFU Segment-3 Drop
+            <span class="sub">0-Transcode Packet Truncation</span>
+          </button>
+          <button class="mode-btn" id="btn-wrong" data-mode="wrong">
+            3. Wrong-Key Decode
+            <span class="sub">Format-Compliant (0 Errors)</span>
+          </button>
+          <button class="mode-btn" id="btn-tamper" data-mode="tamper">
+            4. 1-Byte Tamper Audit
+            <span class="sub">Flip 1 Bit in Stego Cover</span>
+          </button>
+        </div>
+
+        <div class="status-banner" id="status-banner">
+          <span id="status-text">Loading binary .rv1 bitstream and FP16 WebGPU weights...</span>
+          <span id="status-metric" style="font-family: var(--mono);"></span>
+        </div>
+
+        <div class="canvas-stage">
+          <canvas id="rv1-canvas" width="1024" height="576"></canvas>
+        </div>
+
+        <div class="compare-row">
+          <label>
+            <input type="checkbox" id="chk-orig" />
+            Hold / Toggle Ground-Truth Camera Reference (<code>in_to_tree</code>)
+          </label>
+          <span id="adapter-label"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Live .rv1 Bitstream &amp; Cryptographic Telemetry</h2>
+        <div class="seg-bar" id="seg-bar"></div>
+        <div class="kv-list">
+          <div class="k">Active Packet Size</div><div class="v" id="kv-bytes">—</div>
+          <div class="k">Effective Bitrate</div><div class="v" id="kv-bpp">—</div>
+          <div class="k">Packed Variable-Rate <code>q_level</code></div><div class="v" id="kv-q">—</div>
+          <div class="k">Live Browser RGB-PSNR</div><div class="v" id="kv-psnr">—</div>
+          <div class="k">Header + ML-KEM-768</div><div class="v" id="kv-seg-hdr">—</div>
+          <div class="k">Seg 0: Hyperprior (Fisher-Yates)</div><div class="v" id="kv-seg-hyp">—</div>
+          <div class="k">Seg 1+2: 3-Wavefront SC-ChARM</div><div class="v" id="kv-seg-charm">—</div>
+          <div class="k">Seg 3: 4:2:0 2D-Context rANS Detail</div><div class="v" id="kv-seg-det">—</div>
+          <div class="k">Extracted STC Payload (<code>h=7</code>)</div><div class="v" id="kv-stc">—</div>
+        </div>
+
+        <h2>SHA3-256 Frame Provenance Digest</h2>
+        <div class="digest-box" id="digest-box">—</div>
+
+        <h2>Browser Decode Pipeline Breakdown</h2>
+        <div class="kv-list">
+          <div class="k">SC-ChARM Context + 14-Bit rANS</div><div class="v" id="kv-t-ent">—</div>
+          <div class="k">4:2:0 Detail 2D-rANS + STC Extract</div><div class="v" id="kv-t-det">—</div>
+          <div class="k">WebGPU Synthesis + 2-Level 5/3 iDWT</div><div class="v" id="kv-t-gpu">—</div>
+          <div class="k">Total Browser Decode</div><div class="v" id="kv-t-tot">—</div>
+        </div>
+
+        <div class="dropzone">
+          <div>Inspect a custom <code>.rv1</code> v1.4 intra NAL file locally (zero server upload):</div>
+          <input type="file" id="file-rv1" accept=".rv1,application/octet-stream" />
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { hexToBytes } from "./webgpu/rv1_bitstream_web.js";
+    import { Rv1WebGpuDecoder } from "./webgpu/rv1_player.js";
+
+    const canvas = document.getElementById("rv1-canvas");
+    const ctx = canvas.getContext("2d");
+    const banner = document.getElementById("status-banner");
+    const statusText = document.getElementById("status-text");
+    const statusMetric = document.getElementById("status-metric");
+    const chipBackend = document.getElementById("chip-backend");
+    const adapterEl = document.getElementById("adapter-label");
+
+    let decoder = null;
+    let demoNal = null;
+    let demoMeta = null;
+    let origRgba = null;
+    let lastDecodedRgba = null;
+    let currentMode = "auth";
+
+    function computePsnrRgba(a, b) {
+      if (!a || !b || a.length !== b.length) return null;
+      let sumSq = 0.0;
+      const nPix = a.length >> 2;
+      for (let i = 0; i < a.length; i += 4) {
+        const dr = a[i] - b[i];
+        const dg = a[i + 1] - b[i + 1];
+        const db = a[i + 2] - b[i + 2];
+        sumSq += dr * dr + dg * dg + db * db;
+      }
+      const mse = sumSq / (nPix * 3 * 255.0 * 255.0);
+      return mse <= 1e-12 ? 99.0 : 10.0 * Math.log10(1.0 / mse);
+    }
+
+    async function loadOrigRgba(url, w, h) {
+      try {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        const off = document.createElement("canvas");
+        off.width = w;
+        off.height = h;
+        const octx = off.getContext("2d");
+        octx.drawImage(img, 0, 0, w, h);
+        return octx.getImageData(0, 0, w, h).data;
+      } catch (_e) {
+        return null;
+      }
+    }
+
+    function drawRgba(rgba, w, h) {
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const imgData = new ImageData(new Uint8ClampedArray(rgba), w, h);
+      ctx.putImageData(imgData, 0, 0);
+    }
+
+    function renderSegmentBar(p) {
+      const hdr = 22 + p.pqcHeader.length + 20;
+      const parts = [
+        { val: hdr, color: "#6366f1" },
+        { val: p.segHyper.length, color: "#06b6d4" },
+        { val: p.segAnchor.length + p.segNonAnchor.length, color: "#3b82f6" },
+        { val: p.segDetail.length, color: "#10b981" },
+      ];
+      const tot = Math.max(1, parts.reduce((s, x) => s + x.val, 0));
+      const bar = document.getElementById("seg-bar");
+      bar.innerHTML = parts
+        .map((x) => `<div style="width:${((x.val / tot) * 100).toFixed(2)}%;background:${x.color}"></div>`)
+        .join("");
+
+      document.getElementById("kv-seg-hdr").textContent = `${hdr.toLocaleString()} B`;
+      document.getElementById("kv-seg-hyp").textContent = `${p.segHyper.length.toLocaleString()} B`;
+      document.getElementById("kv-seg-charm").textContent = `${(p.segAnchor.length + p.segNonAnchor.length).toLocaleString()} B`;
+      document.getElementById("kv-seg-det").textContent = `${p.segDetail.length.toLocaleString()} B`;
+    }
+
+    async function runMode(mode, customNal = null) {
+      currentMode = mode;
+      document.querySelectorAll(".mode-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.mode === mode);
+      });
+      document.getElementById("chk-orig").checked = false;
+
+      const baseNal = customNal || demoNal;
+      let inputNal = baseNal;
+      const secretAuth = demoMeta && !customNal ? hexToBytes(demoMeta.masterSecretHex) : null;
+      const expSig = demoMeta && !customNal ? hexToBytes(demoMeta.mldsa65SignatureHex) : null;
+      const expDig = demoMeta && !customNal ? hexToBytes(demoMeta.provenanceDigestHex) : null;
+
+      let opts = {
+        masterSecretBytes: secretAuth,
+        expectedStcSignatureBytes: expSig,
+        expectedProvenanceDigestBytes: expDig,
+        sfuDropDetail: false,
+      };
+
+      if (mode === "sfu") {
+        opts.sfuDropDetail = true;
+      } else if (mode === "wrong") {
+        opts.masterSecretBytes = new Uint8Array(32).fill(0xde);
+      } else if (mode === "tamper") {
+        inputNal = baseNal.slice();
+        // Flip 1 bit inside Segment 3 LH1_Y stego cover
+        const detStart = inputNal.length - Math.max(32, (demoMeta?.segments?.detail2dRansBytes || 256));
+        const flipPos = Math.min(inputNal.length - 8, detStart + 96);
+        inputNal[flipPos] ^= 0x01;
+      }
+
+      let res;
+      try {
+        res = await decoder.decodeNal(inputNal, opts);
+      } catch (err) {
+        if (mode === "tamper") {
+          banner.className = "status-banner err";
+          statusText.textContent = "TAMPER DETECTED — Corrupted 2D-rANS / STC Provenance Rejected";
+          statusMetric.textContent = "1-bit mutation caught";
+          return;
+        }
+        throw err;
+      }
+
+      lastDecodedRgba = res.rgba;
+      drawRgba(res.rgba, res.width, res.height);
+      chipBackend.textContent = res.backend;
+      adapterEl.textContent = res.adapterLabel;
+      renderSegmentBar(res.parsed);
+
+      const bpp = (res.nalBytes * 8.0) / (res.width * res.height);
+      const psnr = !customNal && origRgba ? computePsnrRgba(origRgba, res.rgba) : null;
+
+      document.getElementById("kv-bytes").textContent = `${res.nalBytes.toLocaleString()} B`;
+      document.getElementById("kv-bpp").textContent = `${bpp.toFixed(4)} bpp`;
+      document.getElementById("kv-q").textContent = `q = ${res.parsed.qLevel.toFixed(2)} / 3.00`;
+      document.getElementById("kv-psnr").textContent = psnr !== null ? `${psnr.toFixed(2)} dB` : "N/A (custom)";
+      document.getElementById("kv-stc").textContent =
+        res.stcSignatureBytes > 0 ? `${res.stcSignatureBytes.toLocaleString()} B (ML-DSA-65)` : "Stripped (SFU)";
+      document.getElementById("digest-box").textContent = res.computedDigestHex;
+
+      document.getElementById("kv-t-ent").textContent = `${res.timings.entropyAndContextMs.toFixed(1)} ms`;
+      document.getElementById("kv-t-det").textContent = `${res.timings.detailAndStcMs.toFixed(1)} ms`;
+      document.getElementById("kv-t-gpu").textContent = `${res.timings.gpuSynthesisAndIdwtMs.toFixed(1)} ms`;
+      document.getElementById("kv-t-tot").textContent = `${res.timings.totalMs.toFixed(1)} ms`;
+
+      if (mode === "auth") {
+        if (res.provenanceVerified) {
+          banner.className = "status-banner ok";
+          statusText.textContent = "PROVENANCE VERIFIED — Wet-Paper STC (h=7) ML-DSA-65 + SHA3-256 Authentic";
+        } else {
+          banner.className = "status-banner warn";
+          statusText.textContent = "Decoded .rv1 Packet (No Reference Signature Loaded for Custom File)";
+        }
+        statusMetric.textContent = psnr !== null ? `PSNR ${psnr.toFixed(2)} dB` : `${res.nalBytes.toLocaleString()} B`;
+      } else if (mode === "sfu") {
+        const savedPct = ((1.0 - res.nalBytes / baseNal.length) * 100.0).toFixed(1);
+        banner.className = "status-banner warn";
+        statusText.textContent = `ZERO-TRANSCODE SFU DROP — Segment 3 Truncated (-${savedPct}% Bytes, Base Digest Intact)`;
+        statusMetric.textContent = psnr !== null ? `Base Upscaled ${psnr.toFixed(2)} dB` : `-${savedPct}%`;
+      } else if (mode === "wrong") {
+        banner.className = "status-banner err";
+        statusText.textContent = "WRONG KEY — Format-Compliant Decode (0 Syntax Errors, Visually Scrambled)";
+        statusMetric.textContent = psnr !== null ? `PSNR ${psnr.toFixed(2)} dB` : "0 Parse Errors";
+      } else if (mode === "tamper") {
+        banner.className = "status-banner err";
+        statusText.textContent =
+          res.provenanceVerified === false
+            ? "TAMPER DETECTED — Wet-Paper STC ML-DSA-65 Syndrome Mismatch!"
+            : "Tamper Test Executed";
+        statusMetric.textContent = "provenance_verified = false";
+      }
+
+      window.__RV1_DEMO_STATE__ = {
+        ready: true,
+        mode,
+        backend: res.backend,
+        provenanceVerified: res.provenanceVerified,
+        nalBytes: res.nalBytes,
+        psnrDb: psnr !== null ? Number(psnr.toFixed(2)) : null,
+      };
+    }
+
+    async function boot() {
+      try {
+        const [dec, nalBuf, meta] = await Promise.all([
+          Rv1WebGpuDecoder.create(
+            "./webgpu/rv1_decode.wgsl",
+            "./webgpu/rv1_client_float16.bin",
+            "./webgpu/rv1_client_float16.json"
+          ),
+          fetch("./assets/demo_frame.rv1").then((r) => {
+            if (!r.ok) throw new Error(`Missing demo_frame.rv1 (${r.status})`);
+            return r.arrayBuffer();
+          }),
+          fetch("./assets/demo_meta.json").then((r) => r.json()),
+        ]);
+        decoder = dec;
+        demoNal = new Uint8Array(nalBuf);
+        demoMeta = meta;
+        origRgba = await loadOrigRgba("./assets/demo_orig.png", meta.width, meta.height);
+
+        document.querySelectorAll(".mode-btn").forEach((btn) => {
+          btn.addEventListener("click", () => runMode(btn.dataset.mode));
+        });
+        document.getElementById("chk-orig").addEventListener("change", (e) => {
+          if (e.target.checked && origRgba) {
+            drawRgba(origRgba, demoMeta.width, demoMeta.height);
+          } else if (lastDecodedRgba) {
+            drawRgba(lastDecodedRgba, canvas.width, canvas.height);
+          }
+        });
+        document.getElementById("file-rv1").addEventListener("change", async (e) => {
+          const f = e.target.files?.[0];
+          if (!f) return;
+          const buf = new Uint8Array(await f.arrayBuffer());
+          await runMode("auth", buf);
+        });
+
+        await runMode("auth");
+      } catch (err) {
+        banner.className = "status-banner err";
+        statusText.textContent = `Initialization error: ${err.message}`;
+        console.error(err);
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>

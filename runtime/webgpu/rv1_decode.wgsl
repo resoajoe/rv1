@@ -1,11 +1,14 @@
-// Resoa-V1 (RV1) WebGPU Compute Shaders (rv1_decode.wgsl)
+// Resoa-V1 (RV1) v1.4 WebGPU Compute Shaders (rv1_decode.wgsl)
 //
-// Fixes from draft specification:
+// Executes the complete 71,824-parameter (143.6 KB FP16) LightweightSynthesisDecoder
+// plus exact 2-Level Separable Inverse LeGall 5/3 Lifting DWT and BT.709 YCbCr -> RGBA8:
 //   1. Splits DepthwiseResBlock into O(9*C) depthwise_conv3x3_gelu + O(C^2) pointwise_conv1x1_add
-//      (avoiding O(9*C^2) redundant recomputation).
-//   2. Implements exact separable 2-pass Inverse LeGall 5/3 Lifting DWT (vertical then horizontal)
-//      matching LiftingDWT2D.inverse() to < 1e-6 with strict u32/i32 WGSL type safety.
-//   3. Includes PixelShuffle(2) and BT.709 YCbCr -> RGBA8 display conversion.
+//      with exact erf-based GELU matching PyTorch nn.GELU() to < 1e-6.
+//   2. PixelShuffle(2) with optional I-frame neutral_base_prior (+0.5 on LL2_Y) or P-frame b_pred fusion.
+//   3. Exact separable 2-pass Inverse LeGall 5/3 Lifting DWT (vertical -> horizontal).
+//   4. Padded YCbCr -> cropped RGBA8 canvas conversion.
+//
+// All compute entry points bind exclusively on @group(0) for zero empty bind-group validation warnings.
 
 struct ConvUniforms {
     in_w: u32,
@@ -13,9 +16,9 @@ struct ConvUniforms {
     in_ch: u32,
     out_ch: u32,
     add_residual: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    apply_gelu: u32,
+    out_w: u32,
+    out_h: u32,
 };
 
 @group(0) @binding(0) var<uniform> conv_u: ConvUniforms;
@@ -23,9 +26,19 @@ struct ConvUniforms {
 @group(0) @binding(2) var<storage, read> weight_buf: array<f32>;
 @group(0) @binding(3) var<storage, read> bias_buf: array<f32>;
 @group(0) @binding(4) var<storage, read_write> output_buf: array<f32>;
+@group(0) @binding(5) var<storage, read_write> rgba8_out: array<u32>;
+
+fn erf_approx(x: f32) -> f32 {
+    let sign_x = select(-1.0, 1.0, x >= 0.0);
+    let ax = min(abs(x), 8.0);
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    let y = 1.0 - poly * exp(-ax * ax);
+    return sign_x * y;
+}
 
 fn gelu(x: f32) -> f32 {
-    return 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x)));
+    return 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865475));
 }
 
 // Pass 1: Depthwise 3x3 Convolution + GELU  [C, H, W] -> [C, H, W]   O(9*C) per pixel
@@ -58,7 +71,7 @@ fn depthwise_conv3x3_gelu(@builtin(global_invocation_id) gid: vec3<u32>) {
     output_buf[c_off + y * conv_u.in_w + x] = gelu(acc);
 }
 
-// Pass 2: Pointwise 1x1 Convolution (+ optional residual from output_buf)  O(in_ch * out_ch)
+// Pass 2: Pointwise 1x1 Convolution (+ optional GELU, + optional residual from output_buf)
 @compute @workgroup_size(16, 16, 1)
 fn pointwise_conv1x1_add(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
@@ -76,6 +89,9 @@ fn pointwise_conv1x1_add(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var ic: u32 = 0u; ic < conv_u.in_ch; ic = ic + 1u) {
         acc += input_buf[ic * hw + pix] * weight_buf[w_row + ic];
     }
+    if (conv_u.apply_gelu != 0u) {
+        acc = gelu(acc);
+    }
 
     let out_idx = oc * hw + pix;
     if (conv_u.add_residual != 0u) {
@@ -86,6 +102,8 @@ fn pointwise_conv1x1_add(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // Pass 3: PixelShuffle(2)  [out_ch * 4, in_h, in_w] -> [out_ch, in_h * 2, in_w * 2]
+// add_residual == 1u: adds I-frame neutral_base_prior (+0.5 on oc == 0)
+// add_residual == 2u: adds P-frame b_pred tensor from weight_buf
 @compute @workgroup_size(16, 16, 1)
 fn pixel_shuffle_2x(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ox = gid.x;
@@ -105,33 +123,26 @@ fn pixel_shuffle_2x(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let in_hw = conv_u.in_w * conv_u.in_h;
     let out_hw = out_w * out_h;
-    output_buf[oc * out_hw + oy * out_w + ox] = input_buf[ic * in_hw + iy * conv_u.in_w + ix];
+    let dst_idx = oc * out_hw + oy * out_w + ox;
+    var val: f32 = input_buf[ic * in_hw + iy * conv_u.in_w + ix];
+    if (conv_u.add_residual == 1u && oc == 0u) {
+        val += 0.5;
+    } else if (conv_u.add_residual == 2u) {
+        val += weight_buf[dst_idx];
+    }
+    output_buf[dst_idx] = val;
 }
 
-// =====================================================================
-// EXACT SEPARABLE 2D INVERSE LEGALL 5/3 LIFTING WAVELET TRANSFORM
-// =====================================================================
-struct DwtUniforms {
-    half_w: u32,
-    half_h: u32,
-    channels: u32,
-    _pad: u32,
-};
-
-@group(1) @binding(0) var<uniform> dwt_u: DwtUniforms;
-@group(1) @binding(1) var<storage, read> band_low: array<f32>;   // s_h (or s_w)
-@group(1) @binding(2) var<storage, read> band_high: array<f32>;  // d_h (or d_w)
-@group(1) @binding(3) var<storage, read_write> dwt_out: array<f32>;
-
-// Pass 4a: Vertical Inverse Lifting  ([C, half_h, half_w], [C, half_h, half_w]) -> [C, half_h*2, half_w]
+// Pass 4a: Vertical Inverse Lifting  ([C, half_h, W], [C, half_h, W]) -> [C, half_h * 2, W]
+// input_buf = band_low, weight_buf = band_high, conv_u = (in_w: W, in_h: half_h, in_ch: C)
 @compute @workgroup_size(16, 16, 1)
 fn inverse_lifting_dwt_vertical(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
     let hy = gid.y;
     let c = gid.z;
-    let W = dwt_u.half_w;
-    let H2 = dwt_u.half_h;
-    if (x >= W || hy >= H2 || c >= dwt_u.channels) {
+    let W = conv_u.in_w;
+    let H2 = conv_u.in_h;
+    if (x >= W || hy >= H2 || c >= conv_u.in_ch) {
         return;
     }
 
@@ -141,33 +152,34 @@ fn inverse_lifting_dwt_vertical(@builtin(global_invocation_id) gid: vec3<u32>) {
     let next_y = min(hy + 1u, H2 - 1u);
     let prev_next_y = select(next_y - 1u, 0u, next_y == 0u);
 
-    let d_cur = band_high[base_in + hy * W + x];
-    let d_prev = band_high[base_in + prev_y * W + x];
-    let s_cur = band_low[base_in + hy * W + x];
+    let d_cur = weight_buf[base_in + hy * W + x];
+    let d_prev = weight_buf[base_in + prev_y * W + x];
+    let s_cur = input_buf[base_in + hy * W + x];
     let even_cur = s_cur - 0.25 * (d_cur + d_prev);
 
-    let d_next = band_high[base_in + next_y * W + x];
-    let d_next_prev = band_high[base_in + prev_next_y * W + x];
-    let s_next = band_low[base_in + next_y * W + x];
+    let d_next = weight_buf[base_in + next_y * W + x];
+    let d_next_prev = weight_buf[base_in + prev_next_y * W + x];
+    let s_next = input_buf[base_in + next_y * W + x];
     let even_next = s_next - 0.25 * (d_next + d_next_prev);
 
     let odd_cur = d_cur + 0.5 * (even_cur + even_next);
 
     let full_h = H2 * 2u;
     let base_out = c * full_h * W;
-    dwt_out[base_out + (hy * 2u) * W + x] = even_cur;
-    dwt_out[base_out + (hy * 2u + 1u) * W + x] = odd_cur;
+    output_buf[base_out + (hy * 2u) * W + x] = even_cur;
+    output_buf[base_out + (hy * 2u + 1u) * W + x] = odd_cur;
 }
 
-// Pass 4b: Horizontal Inverse Lifting  ([C, H, half_w], [C, H, half_w]) -> [C, H, half_w*2]
+// Pass 4b: Horizontal Inverse Lifting  ([C, H, half_w], [C, H, half_w]) -> [C, H, half_w * 2]
+// input_buf = band_low, weight_buf = band_high, conv_u = (in_w: half_w, in_h: H, in_ch: C)
 @compute @workgroup_size(16, 16, 1)
 fn inverse_lifting_dwt_horizontal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hx = gid.x;
     let y = gid.y;
     let c = gid.z;
-    let W2 = dwt_u.half_w;
-    let H = dwt_u.half_h; // Full H after vertical pass
-    if (hx >= W2 || y >= H || c >= dwt_u.channels) {
+    let W2 = conv_u.in_w;
+    let H = conv_u.in_h;
+    if (hx >= W2 || y >= H || c >= conv_u.in_ch) {
         return;
     }
 
@@ -176,42 +188,41 @@ fn inverse_lifting_dwt_horizontal(@builtin(global_invocation_id) gid: vec3<u32>)
     let next_x = min(hx + 1u, W2 - 1u);
     let prev_next_x = select(next_x - 1u, 0u, next_x == 0u);
 
-    let d_cur = band_high[base_in + hx];
-    let d_prev = band_high[base_in + prev_x];
-    let s_cur = band_low[base_in + hx];
+    let d_cur = weight_buf[base_in + hx];
+    let d_prev = weight_buf[base_in + prev_x];
+    let s_cur = input_buf[base_in + hx];
     let even_cur = s_cur - 0.25 * (d_cur + d_prev);
 
-    let d_next = band_high[base_in + next_x];
-    let d_next_prev = band_high[base_in + prev_next_x];
-    let s_next = band_low[base_in + next_x];
+    let d_next = weight_buf[base_in + next_x];
+    let d_next_prev = weight_buf[base_in + prev_next_x];
+    let s_next = input_buf[base_in + next_x];
     let even_next = s_next - 0.25 * (d_next + d_next_prev);
 
     let odd_cur = d_cur + 0.5 * (even_cur + even_next);
 
     let full_w = W2 * 2u;
     let base_out = c * H * full_w + y * full_w;
-    dwt_out[base_out + hx * 2u] = even_cur;
-    dwt_out[base_out + hx * 2u + 1u] = odd_cur;
+    output_buf[base_out + hx * 2u] = even_cur;
+    output_buf[base_out + hx * 2u + 1u] = odd_cur;
 }
 
-// Pass 5: BT.709 YCbCr -> Packed RGBA8 (u32) for WebGPU Canvas Blit
-@group(2) @binding(0) var<storage, read> ycbcr_buf: array<f32>;
-@group(2) @binding(1) var<storage, read_write> rgba8_out: array<u32>;
-
+// Pass 5: Padded BT.709 YCbCr [3, in_h, in_w] -> Cropped Packed RGBA8 (u32) [out_h * out_w]
 @compute @workgroup_size(16, 16, 1)
 fn ycbcr_to_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
     let y = gid.y;
-    let W = dwt_u.half_w;
-    let H = dwt_u.half_h;
-    if (x >= W || y >= H) {
+    let pad_w = conv_u.in_w;
+    let pad_h = conv_u.in_h;
+    let out_w = conv_u.out_w;
+    let out_h = conv_u.out_h;
+    if (x >= out_w || y >= out_h) {
         return;
     }
-    let hw = W * H;
-    let idx = y * W + x;
-    let Y = ycbcr_buf[idx];
-    let Cb = ycbcr_buf[hw + idx];
-    let Cr = ycbcr_buf[2u * hw + idx];
+    let pad_hw = pad_w * pad_h;
+    let in_idx = y * pad_w + x;
+    let Y = input_buf[in_idx];
+    let Cb = input_buf[pad_hw + in_idx];
+    let Cr = input_buf[2u * pad_hw + in_idx];
 
     let r_raw = Y + 1.5748 * Cr;
     let b_raw = Y + 1.8556 * Cb;
@@ -223,5 +234,5 @@ fn ycbcr_to_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r8 = u32(round(r * 255.0)) & 0xFFu;
     let g8 = u32(round(g * 255.0)) & 0xFFu;
     let b8 = u32(round(b * 255.0)) & 0xFFu;
-    rgba8_out[idx] = r8 | (g8 << 8u) | (b8 << 16u) | (0xFFu << 24u);
+    rgba8_out[y * out_w + x] = r8 | (g8 << 8u) | (b8 << 16u) | (0xFFu << 24u);
 }

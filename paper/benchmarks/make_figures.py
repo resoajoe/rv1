@@ -1,4 +1,4 @@
-"""Generate v1.3 publication figures strictly from measured empirical results.json."""
+"""Generate v1.4 publication figures strictly from measured empirical results.json."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def main():
     rd = data["exp1_rd_comparison"]
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.2))
     for label, key, marker, color in [
-        ("Resoa-V1 v1.3 (.rv1 + PQC + STC)", "rv1", "o", "#0066CC"),
+        ("Resoa-V1 v1.4 (.rv1 + PQC + STC)", "rv1", "o", "#0066CC"),
         ("SVT-AV1 v4.3.0 (preset 6, 10-bit)", "svt_av1", "s", "#D95F02"),
         ("x265 / HEVC (medium, 10-bit)", "x265", "^", "#1B9E77"),
         ("VP9 (libvpx-vp9, cpu-used 4)", "vp9", "D", "#7570B3"),
@@ -170,7 +170,7 @@ def main():
         fig, axes = plt.subplots(1, 3, figsize=(11.5, 3.4))
         for ax, pth, ttl in [
             (axes[0], p_orig, "Real Xiph Camera Frame"),
-            (axes[1], p_auth, "RV1 v1.3 Authorized Decode\n(ML-KEM-768 + ML-DSA-65 Verified)"),
+            (axes[1], p_auth, "RV1 v1.4 Authorized Decode\n(ML-KEM-768 + ML-DSA-65 Verified)"),
             (axes[2], p_wrong, f"RV1 Wrong-Key Decode (0 Errors)\nPSNR={sec['wrong_key_psnr_db']} dB, MS-SSIM={sec['wrong_key_ms_ssim']}"),
         ]:
             ax.imshow(Image.open(pth))
@@ -180,7 +180,7 @@ def main():
         fig.savefig(os.path.join(FIG_DIR, "fig5_pqc_visual.png"), bbox_inches="tight")
         plt.close(fig)
 
-    print(f"[RV1 v1.3 Figures] Generated empirical figures in {FIG_DIR}")
+    print(f"[RV1 v1.4 Figures] Generated empirical figures in {FIG_DIR}")
 
 
 if __name__ == "__main__":

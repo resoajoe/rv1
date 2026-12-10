@@ -216,7 +216,9 @@ def _ll1_texture_priority_indices(ll1_hat: np.ndarray, k_steg: bytes, total_n: i
     var_ll1 = _local_variance_3x3(ll1_hat.astype(np.float32))
     # Use luma + chroma combined spatial texture map broadcasted across all 6 LH1/HL1 planes
     spatial_var = np.mean(var_ll1, axis=0, keepdims=True)  # [1, H/2, W/2]
-    full_var = np.broadcast_to(spatial_var, (6, ll1_hat.shape[1], ll1_hat.shape[2])).reshape(-1)
+    hw_plane = ll1_hat.shape[1] * ll1_hat.shape[2]
+    n_planes = max(1, total_n // max(hw_plane, 1))
+    full_var = np.broadcast_to(spatial_var, (n_planes, ll1_hat.shape[1], ll1_hat.shape[2])).reshape(-1)
     assert full_var.size == total_n
 
     # Deterministic descending sort with K_steg tie-breaking, then keyed shuffle within top 25% textured pool

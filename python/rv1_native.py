@@ -253,6 +253,7 @@ _lib.rv1_inv_dwt_2level_v13_mt.argtypes = [
     ctypes.POINTER(ctypes.c_float),
     ctypes.POINTER(ctypes.c_float),
     ctypes.POINTER(ctypes.c_uint16),
+    ctypes.c_int32,
 ]
 _lib.rv1_inv_dwt_2level_v13_mt.restype = ctypes.c_int32
 
@@ -262,9 +263,36 @@ _lib.rv1_predict_detail_from_ycbcr_ref_mt.argtypes = [
     ctypes.POINTER(ctypes.c_uint16),
     ctypes.c_int32,
     ctypes.c_int32,
+    ctypes.c_int32,
     ctypes.POINTER(ctypes.c_float),
 ]
 _lib.rv1_predict_detail_from_ycbcr_ref_mt.restype = ctypes.c_int32
+
+_lib.rv1_rans_encode_detail_2d_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+]
+_lib.rv1_rans_encode_detail_2d_mt.restype = ctypes.c_int32
+
+_lib.rv1_rans_decode_detail_2d_mt.argtypes = [
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_char_p,
+    ctypes.c_uint64,
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.POINTER(ctypes.c_int32),
+]
+_lib.rv1_rans_decode_detail_2d_mt.restype = ctypes.c_int32
 
 _lib.rv1_mlkem768_keygen.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
 _lib.rv1_mlkem768_keygen.restype = ctypes.c_int32
@@ -411,6 +439,23 @@ def rans_decode_gaussian_mt(data: bytes, sigmas: np.ndarray) -> np.ndarray:
     if rc != 0:
         raise RuntimeError("rv1_rans_decode_gaussian_mt failed")
     return out.reshape(sigmas.shape)
+
+
+def rans_decode_gaussian_idx_mt(data: bytes, sidx: np.ndarray) -> np.ndarray:
+    buf = np.frombuffer(data, dtype=np.uint8)
+    idx = np.ascontiguousarray(sidx.reshape(-1), dtype=np.uint8)
+    n = int(idx.size)
+    out = np.empty(n, dtype=np.int32)
+    rc = _lib.rv1_rans_decode_gaussian_idx_mt(
+        buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        int(buf.size),
+        idx.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        n,
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_rans_decode_gaussian_idx_mt failed")
+    return out.reshape(sidx.shape)
 
 
 def rans_encode_sparse_mt(
@@ -692,12 +737,91 @@ def stc_embed_viterbi_h7_native(
     return out, float(total_cost.value)
 
 
+def rans_encode_detail_2d_mt(
+    symbols_chw: np.ndarray,
+    num_stripes: int = 4,
+    sign_key: bytes = None,
+    frame_nonce: int = 0,
+) -> bytes:
+    syms = np.ascontiguousarray(symbols_chw, dtype=np.int32)
+    C, H, W = syms.shape
+    cap = max(4 * int(syms.size) + 16384, 32768)
+    out = np.empty(cap, dtype=np.uint8)
+    written = _lib.rv1_rans_encode_detail_2d_mt(
+        syms.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        int(C),
+        int(H),
+        int(W),
+        int(num_stripes),
+        sign_key,
+        ctypes.c_uint64(frame_nonce),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        cap,
+    )
+    if written < 0:
+        raise RuntimeError("rv1_rans_encode_detail_2d_mt overflow")
+    return out[:written].tobytes()
+
+
+def rans_decode_detail_2d_mt(
+    data: bytes,
+    shape: Tuple[int, int, int],
+    sign_key: bytes = None,
+    frame_nonce: int = 0,
+    add_ref: np.ndarray = None,
+    reuse_buffers: bool = True,
+) -> np.ndarray:
+    if len(data) > 0 and data[0] != 0xD2:
+        return rans_decode_sparse_mt(
+            data, shape, sign_key=sign_key, frame_nonce=frame_nonce, add_ref=add_ref, reuse_buffers=reuse_buffers
+        )
+    buf = np.frombuffer(data, dtype=np.uint8)
+    C, H, W = shape
+    n = int(C * H * W)
+    if reuse_buffers:
+        slots = _REUSABLE_DETAIL_CACHE.get(n)
+        if slots is None:
+            slots = []
+            _REUSABLE_DETAIL_CACHE[n] = slots
+        out = None
+        ref_addr = add_ref.ctypes.data if add_ref is not None else 0
+        for idx in range(len(slots)):
+            if sys.getrefcount(slots[idx]) == 2 and slots[idx].ctypes.data != ref_addr:
+                out = slots[idx]
+                break
+        if out is None:
+            out = np.empty(n, dtype=np.int32)
+            if len(slots) < 8:
+                slots.append(out)
+    else:
+        out = np.empty(n, dtype=np.int32)
+    ref_ptr = None
+    if add_ref is not None:
+        ref_c = np.ascontiguousarray(add_ref.reshape(-1), dtype=np.int32)
+        ref_ptr = ref_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+    rc = _lib.rv1_rans_decode_detail_2d_mt(
+        buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        int(buf.size),
+        int(C),
+        int(H),
+        int(W),
+        sign_key,
+        ctypes.c_uint64(frame_nonce),
+        ref_ptr,
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    if rc != 0:
+        raise RuntimeError("rv1_rans_decode_detail_2d_mt failed")
+    return out.reshape(shape)
+
+
 def predict_detail_from_ycbcr_ref_mt(
     ycbcr_ref_3: np.ndarray,
     flow_half_2: np.ndarray,
     pad_h: int,
     pad_w: int,
     reuse_buffers: bool = True,
+    detail_channels: int = 9,
 ) -> np.ndarray:
     yc = np.ascontiguousarray(ycbcr_ref_3, dtype=np.float32)
     fl_f32_ptr = None
@@ -708,14 +832,15 @@ def predict_detail_from_ycbcr_ref_mt(
     else:
         fl = np.ascontiguousarray(flow_half_2, dtype=np.float32)
         fl_f32_ptr = fl.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-    shape = (9, pad_h // 2, pad_w // 2)
-    out = _get_pool_slot(_REUSABLE_PRED_CACHE, (pad_h, pad_w), shape, np.float32) if reuse_buffers else np.empty(shape, dtype=np.float32)
+    shape = (detail_channels, pad_h // 2, pad_w // 2)
+    out = _get_pool_slot(_REUSABLE_PRED_CACHE, (detail_channels, pad_h, pad_w), shape, np.float32) if reuse_buffers else np.empty(shape, dtype=np.float32)
     rc = _lib.rv1_predict_detail_from_ycbcr_ref_mt(
         yc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         fl_f32_ptr,
         fl_f16_ptr,
         int(pad_h),
         int(pad_w),
+        int(detail_channels),
         out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
     )
     if rc != 0:
@@ -738,8 +863,17 @@ def inv_dwt_2level_v13_mt(
     need_ycbcr_padded: bool = False,
     reuse_buffers: bool = True,
     ll1_f16: bool = False,
+    detail_channels: int = None,
 ):
     b_c = np.ascontiguousarray(b_hat_12, dtype=np.float32)
+    det_ch = detail_channels
+    if det_ch is None:
+        if q_detail_9 is not None:
+            det_ch = int(q_detail_9.shape[0])
+        elif pred_detail_9 is not None:
+            det_ch = int(pred_detail_9.shape[0])
+        else:
+            det_ch = 9
     q_ptr = None
     if q_detail_9 is not None:
         q_c = np.ascontiguousarray(q_detail_9, dtype=np.int32)
@@ -812,6 +946,7 @@ def inv_dwt_2level_v13_mt(
         ll1_ptr,
         ycbcr_ptr,
         ll1_f16_ptr,
+        int(det_ch),
     )
     if rc != 0:
         raise RuntimeError("rv1_inv_dwt_2level_v13_mt failed")
