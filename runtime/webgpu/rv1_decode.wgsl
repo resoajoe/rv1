@@ -103,7 +103,8 @@ fn pointwise_conv1x1_add(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Pass 3: PixelShuffle(2)  [out_ch * 4, in_h, in_w] -> [out_ch, in_h * 2, in_w * 2]
 // add_residual == 1u: adds I-frame neutral_base_prior (+0.5 on oc == 0)
-// add_residual == 2u: adds P-frame b_pred tensor from weight_buf
+// add_residual == 2u: adds tensor from weight_buf (P-frame b_pred or CrossBandDetailPredictor + dequant(q))
+// add_residual == 3u: fused 0.35 * d_base_pred + weight_buf (inter_fused_prior_warp mode)
 @compute @workgroup_size(16, 16, 1)
 fn pixel_shuffle_2x(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ox = gid.x;
@@ -129,6 +130,8 @@ fn pixel_shuffle_2x(@builtin(global_invocation_id) gid: vec3<u32>) {
         val += 0.5;
     } else if (conv_u.add_residual == 2u) {
         val += weight_buf[dst_idx];
+    } else if (conv_u.add_residual == 3u) {
+        val = 0.35 * val + weight_buf[dst_idx];
     }
     output_buf[dst_idx] = val;
 }

@@ -12,7 +12,16 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
-from rv1_bitstream import decode_nal_to_frame, encode_frame_to_nal, strip_detail_layer_sfu
+from rv1_bitstream import (
+    decode_nal_to_frame,
+    decode_rv1_container,
+    encode_frame_to_nal,
+    encode_video_to_rv1_container,
+    pack_rv1_container,
+    strip_container_detail_sfu,
+    strip_detail_layer_sfu,
+    unpack_rv1_container,
+)
 from rv1_core import LiftingDWT2D, ResoaV1Codec, get_gop_reference, ycbcr_to_rgb
 from rv1_native import (
     inv_dwt_2level_ycbcr_to_rgb_mt,
@@ -278,6 +287,75 @@ class TestNativeAndBitstream(unittest.TestCase):
         self.assertAlmostEqual(dec_hi["q_level"], round(round(2.75 * 21.0) / 21.0, 4), places=3)
         self.assertLess((dec_lo["y_hat"] - y_lo).abs().max().item(), 1e-5)
         self.assertLess((dec_hi["y_hat"] - y_hi).abs().max().item(), 1e-5)
+
+    def test_v15_rv1v_container_per_pframe_merkle_stc_and_sfu(self):
+        """Verify seekable RV1V multi-frame container, per-P-frame 32B Merkle STC, and mid-GOP tamper rejection."""
+        torch.manual_seed(2027)
+        codec = ResoaV1Codec().eval()
+        kem_pk, kem_sk = mlkem768_keygen()
+        dsa_pk, dsa_sk = mldsa65_keygen()
+
+        rng = np.random.default_rng(15)
+        base = rng.uniform(0.1, 0.9, size=(3, 512, 512)).astype(np.float32)
+        frames = np.stack(
+            [np.clip(base + 0.025 * rng.standard_normal(base.shape).astype(np.float32), 0.0, 1.0) for _ in range(5)],
+            axis=0,
+        )
+
+        container_bytes, _ = encode_video_to_rv1_container(
+            codec,
+            frames,
+            q_base=2.0,
+            detail_step_base=0.04,
+            gop_size=32,
+            fps_num=24,
+            fps_den=1,
+            pqc_kem_pk=kem_pk,
+            pqc_dsa_sk=dsa_sk,
+            pqc_dsa_pk=dsa_pk,
+            enable_pframe_stc=True,
+            use_rdoq=True,
+            metadata={"suite": "test_v15"},
+        )
+
+        parsed = unpack_rv1_container(container_bytes)
+        self.assertTrue(parsed["is_container"])
+        self.assertEqual(parsed["num_frames"], 5)
+        self.assertEqual(parsed["frames"][0]["stc_payload_len"], 3309)
+        for t in range(1, 5):
+            self.assertEqual(parsed["frames"][t]["stc_payload_len"], 32)
+
+        dec_res = decode_rv1_container(codec, container_bytes, pqc_kem_sk=kem_sk)
+        self.assertEqual(dec_res["frames_tchw"].shape, (5, 3, 512, 512))
+        for rep in dec_res["reports"]:
+            self.assertTrue(rep["provenance_verified"], f"Frame {rep['index']} failed STC verification")
+
+        # Zero-transcode SFU leaf-only & full container stripping
+        sfu_leaf = strip_container_detail_sfu(container_bytes, leaf_only=True)
+        sfu_full = strip_container_detail_sfu(container_bytes, leaf_only=False)
+        self.assertLess(len(sfu_leaf), len(container_bytes))
+        self.assertLess(len(sfu_full), len(sfu_leaf))
+        dec_sfu = decode_rv1_container(codec, sfu_full, pqc_kem_sk=kem_sk)
+        self.assertEqual(dec_sfu["frames_tchw"].shape, (5, 3, 512, 512))
+
+        # Mid-GOP P-frame tamper: flip 1 byte in P-frame 2's base residual (`seg_non_anchor`) and re-mux
+        nals_tampered = [f["nal_bytes"] for f in parsed["frames"]]
+        p2 = bytearray(nals_tampered[2])
+        # Offset table starts at byte 22 on P-frames (no PQC header): <5I> = hyper, motion, anchor, non_anchor, detail
+        import struct
+        lh, lm, la, lna, ld = struct.unpack_from("<5I", p2, 22)
+        non_anchor_pos = 22 + 20 + lh + lm + la
+        p2[non_anchor_pos + max(0, lna // 2)] ^= 0x01
+        nals_tampered[2] = bytes(p2)
+        tampered_container = pack_rv1_container(
+            nals_tampered, width=512, height=512, fps_num=24, fps_den=1, gop_size=32, default_q=2.0, pqc_dsa_pk=dsa_pk
+        )
+        try:
+            bad_res = decode_rv1_container(codec, tampered_container, pqc_kem_sk=kem_sk)
+            self.assertTrue(bad_res["reports"][0]["provenance_verified"])
+            self.assertFalse(bad_res["reports"][2]["provenance_verified"])
+        except RuntimeError:
+            pass  # rANS stream sanity check rejection is also valid tamper detection
 
 
 if __name__ == "__main__":

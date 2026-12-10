@@ -1,13 +1,13 @@
 {
   "title": "Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming",
-  "description": "Open-source, clean-room wavelet-conditioned unified variable-rate neural video codec (v1.4.0) designed for 4K/8K streaming with 16.0x lower measured FP16 decoder GPU memory, a 71,824-parameter (143.6 KB FP16) depthwise-separable synthesis decoder achieving real-time 4K end-to-end decoding (28.61 ms / 35.0 fps P-frame and 27.19 ms / 36.8 fps I-frame on Apple M3 Max), 3-wavefront SC-ChARM spatial-channel context coding, 4:2:0 8x8 zero-tile 2D-context 14-bit rANS detail coding, a standalone browser WebGPU .rv1 player, zero-transcode SFU spatial layer dropping, native NIST FIPS-203 ML-KEM-768 format-compliant selective encryption (SHAKE-256 Fisher-Yates bijection + 96-channel sign masking), and Wet-Paper Viterbi Syndrome-Trellis Codes carrying motion- and quality-bound NIST FIPS-204 ML-DSA-65 frame provenance signatures. Includes PyTorch reference stack, persistent-pool C++17 + ARM NEON OpenSSL 3.6+ PQC & rANS runtime, standalone WebGPU player (docs/index.html), reproducible 5-codec (SVT-AV1, VP9, x265, x264, RV1) benchmarks, and research preprint.",
+  "description": "Open-source, clean-room wavelet-conditioned unified variable-rate neural video codec (v1.5.0) designed for 4K/8K streaming with 16.0x lower measured FP16 decoder GPU memory, a 71,824-parameter base synthesis decoder + 1,428-parameter CrossBandDetailPredictor (73,252 total params, 146.5 KB FP16) achieving real-time 4K end-to-end decoding (32.27 ms / 31.0 fps P-frame w/ Merkle STC and 31.42 ms / 31.8 fps I-frame w/ ML-KEM-768 + ML-DSA-65 on Apple M3 Max), encoder-only Bayesian RDOQ + 8x8 zero-tile RDO detail pruning (3.04x-3.05x SVT-AV1 BPP, 30.65-33.76 dB PSNR, 67.0-92.2 VMAF from 1 unified model), 3-wavefront SC-ChARM context coding, seekable RV1V multi-frame stream container & CLI, multi-frame browser WebGPU .rv1 video player, zero-transcode SFU spatial layer dropping, native NIST FIPS-203 ML-KEM-768 format-compliant selective encryption, and full-GOP Wet-Paper Viterbi Syndrome-Trellis Codes carrying keyframe FIPS-204 ML-DSA-65 signatures (3,309 B) and per-P-frame 32-byte SHAKE-256 Causal-DAG Merkle tags.",
   "creators": [
     {
       "name": "Cox, Joe",
       "affiliation": "Resoa Project"
     }
   ],
-  "version": "1.4.0",
+  "version": "1.5.0",
   "license": "apache-2.0",
   "upload_type": "software",
   "access_right": "open",
@@ -16,6 +16,7 @@
     "neural video compression",
     "lifting wavelet transform",
     "variable-rate compression",
+    "rate-distortion optimized quantization",
     "post-quantum cryptography",
     "ML-KEM-768",
     "ML-DSA-65",

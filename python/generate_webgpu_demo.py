@@ -1,11 +1,13 @@
 """
-Generate self-contained WebGPU browser demo assets in docs/ from the trained unified RV1 v1.4 checkpoint.
+Generate self-contained Multi-Frame WebGPU browser demo assets in docs/ from the trained unified RV1 v1.5 checkpoint.
 
 Produces:
   - docs/webgpu/{rv1_decode.wgsl, rv1_bitstream_web.js, rv1_player.js, rv1_client_float16.bin, rv1_client_float16.json}
-  - docs/assets/demo_frame.rv1  (real held-out Xiph camera frame encoded as v1.4 NAL w/ ML-KEM-768 + ML-DSA-65 STC)
-  - docs/assets/demo_orig.png   (ground-truth RGB reference for live browser PSNR & split comparison)
-  - docs/assets/demo_meta.json  (authorized master_secret hex, SHA3-256 digest, ML-DSA-65 signature & public key)
+  - docs/assets/demo_clip.rv1   (8-frame real held-out Xiph camera video clip muxed as seekable `RV1V` container
+                                 with keyframe ML-KEM-768 + ML-DSA-65 [3,309 B] & P-frame 32-byte Merkle STC tags)
+  - docs/assets/demo_frame.rv1  (Frame-0 standalone `.rv1` NAL for single-frame compatibility)
+  - docs/assets/demo_orig.png   (Frame-0 ground-truth RGB reference for live browser PSNR & reference toggle)
+  - docs/assets/demo_meta.json  (stream telemetry, cryptographic verification metadata, and per-frame GOP stats)
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import shutil
 import sys
@@ -25,41 +28,69 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT_DIR, "python"))
 
 from export_webgpu import export_decoder_to_webgpu, export_full_client_to_webgpu
-from rv1_bitstream import decode_nal_to_frame, encode_frame_to_nal, strip_detail_layer_sfu
+from rv1_bitstream import (
+    FRAME_INTRA,
+    decode_nal_to_frame,
+    decode_rv1_container,
+    encode_video_to_rv1_container,
+    strip_container_detail_sfu,
+    strip_detail_layer_sfu,
+    unpack_rv1_container,
+)
 from rv1_core import ResoaV1Codec
 from rv1_dataset import generate_natural_clip
 from rv1_native import mldsa65_keygen, mlkem768_keygen
 
 
-def load_demo_frame(test_video_dir: str, height: int = 576, width: int = 1024) -> tuple[np.ndarray, str]:
+def load_demo_clip(
+    test_video_dir: str, num_frames: int = 8, stride: int = 2, height: int = 576, width: int = 1024
+) -> tuple[np.ndarray, str]:
     videos = sorted(glob.glob(os.path.join(test_video_dir, "*.mkv")))
     if videos:
-        # Pick in_to_tree_1080p.mkv (rich foliage + castle detail) if present
         chosen = next((p for p in videos if "in_to_tree" in os.path.basename(p)), videos[0])
         cap = cv2.VideoCapture(chosen)
-        ok, bgr = cap.read()
+        raw_frames = []
+        need_raw = (num_frames - 1) * stride + 1
+        while len(raw_frames) < need_raw:
+            ok, bgr = cap.read()
+            if not ok:
+                break
+            raw_frames.append(bgr)
         cap.release()
-        if ok:
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            if (rgb.shape[0], rgb.shape[1]) != (height, width):
-                rgb = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)
-            return rgb.transpose(2, 0, 1).astype(np.float32) / 255.0, os.path.basename(chosen)
-    return generate_natural_clip(1, height, width, seed=2027)[0], "synthetic_fallback"
+        sampled = raw_frames[::stride][:num_frames]
+        if len(sampled) == num_frames:
+            out = []
+            for bgr in sampled:
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                if (rgb.shape[0], rgb.shape[1]) != (height, width):
+                    rgb = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)
+                out.append(rgb.transpose(2, 0, 1).astype(np.float32) / 255.0)
+            return np.stack(out, axis=0), os.path.basename(chosen)
+    return generate_natural_clip(num_frames, height, width, seed=2027), "synthetic_fallback"
+
+
+def _psnr(a: np.ndarray, b: np.ndarray) -> float:
+    mse = float(np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2))
+    return 99.0 if mse <= 1e-12 else 10.0 * math.log10(1.0 / mse)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build standalone WebGPU .rv1 browser demo bundle in docs/")
-    parser.add_argument("--checkpoint", type=str, default=os.path.join(ROOT_DIR, "checkpoints", "rv1_q3_high.pt"))
+    parser = argparse.ArgumentParser(description="Build standalone Multi-Frame WebGPU .rv1 browser demo in docs/")
+    parser.add_argument("--checkpoint", type=str, default=os.path.join(ROOT_DIR, "checkpoints", "rv1_v15_unified.pt"))
     parser.add_argument("--test-video-dir", type=str, default=os.path.join(ROOT_DIR, "data", "test_video"))
     parser.add_argument("--docs-dir", type=str, default=os.path.join(ROOT_DIR, "docs"))
-    parser.add_argument("--q-level", type=float, default=2.70)
-    parser.add_argument("--detail-step", type=float, default=0.055)
+    parser.add_argument("--num-frames", type=int, default=5)
+    parser.add_argument("--q-level", type=float, default=2.35)
+    parser.add_argument("--detail-step", type=float, default=0.064)
     args = parser.parse_args()
 
-    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    ckpt_path = args.checkpoint
+    if not os.path.exists(ckpt_path):
+        ckpt_path = os.path.join(ROOT_DIR, "checkpoints", "rv1_q3_high.pt")
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     codec = ResoaV1Codec()
     codec.load_state_dict(ckpt["model"] if "model" in ckpt else ckpt)
-    # Round-trip weights through FP16 so exported FP16 browser weights match encoder entropy tables bit-for-bit!
+    # Round-trip weights through FP16 so exported FP16 browser weights match encoder entropy tables!
     codec = codec.half().float().eval()
 
     webgpu_dst = os.path.join(args.docs_dir, "webgpu")
@@ -70,7 +101,7 @@ def main():
     # 1. Export FP16 weights to runtime/webgpu/weights and docs/webgpu
     rt_weights = os.path.join(ROOT_DIR, "runtime", "webgpu", "weights")
     os.makedirs(rt_weights, exist_ok=True)
-    export_decoder_to_webgpu(
+    dec_manifest = export_decoder_to_webgpu(
         codec.decoder,
         os.path.join(rt_weights, "rv1_decoder_float16.bin"),
         os.path.join(rt_weights, "rv1_decoder_float16.json"),
@@ -88,62 +119,96 @@ def main():
     for wname in ("rv1_client_float16.bin", "rv1_client_float16.json", "rv1_decoder_float16.bin", "rv1_decoder_float16.json"):
         shutil.copy2(os.path.join(rt_weights, wname), os.path.join(webgpu_dst, wname))
 
-    # 2. Encode real held-out Xiph camera frame into binary .rv1 v1.4 packet with ML-KEM-768 + ML-DSA-65 STC
-    frame_chw, source_name = load_demo_frame(args.test_video_dir, height=576, width=1024)
-    frame_t = torch.from_numpy(frame_chw).unsqueeze(0)
+    # 2. Encode real held-out 8-frame Xiph camera sequence into seekable RV1V v1.5 container
+    H, W = 576, 1024
+    clip_tchw, source_name = load_demo_clip(args.test_video_dir, num_frames=args.num_frames, stride=2, height=H, width=W)
+    T = clip_tchw.shape[0]
     kem_pk, kem_sk = mlkem768_keygen()
     dsa_pk, dsa_sk = mldsa65_keygen()
 
-    nal, _, tel = encode_frame_to_nal(
+    clip_bytes, tels = encode_video_to_rv1_container(
         codec,
-        frame_t,
-        gop_id=1,
-        frame_idx=0,
-        detail_step=args.detail_step,
-        include_detail=True,
+        clip_tchw,
+        q_base=args.q_level,
+        detail_step_base=args.detail_step,
+        gop_size=32,
+        fps_num=12,
+        fps_den=1,
         pqc_kem_pk=kem_pk,
         pqc_dsa_sk=dsa_sk,
-        q_level=args.q_level,
+        pqc_dsa_pk=dsa_pk,
+        enable_pframe_stc=True,
+        use_rdoq=True,
+        metadata={"encoder": "RV1-v1.5.0", "clip": source_name},
     )
-    dec = decode_nal_to_frame(codec, nal, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)
-    assert dec["provenance_verified"] is True, "Demo NAL provenance verification failed!"
-    nal_sfu = strip_detail_layer_sfu(nal)
 
-    rec_np = dec["rgb_hat"][0].numpy()
-    mse = float(np.mean((frame_chw.astype(np.float64) - rec_np.astype(np.float64)) ** 2))
-    psnr_db = 10.0 * np.log10(1.0 / max(mse, 1e-12))
+    dec_clip = decode_rv1_container(codec, clip_bytes, pqc_kem_sk=kem_sk)
+    for rep in dec_clip["reports"]:
+        assert rep["provenance_verified"] is True, f"Demo clip frame {rep['index']} failed STC verification!"
 
-    nal_path = os.path.join(assets_dst, "demo_frame.rv1")
-    with open(nal_path, "wb") as f:
-        f.write(nal)
+    sfu_clip_bytes = strip_container_detail_sfu(clip_bytes, leaf_only=False)
+    dec_sfu = decode_rv1_container(codec, sfu_clip_bytes, pqc_kem_sk=kem_sk)
 
-    orig_bgr = cv2.cvtColor(np.clip(np.rint(frame_chw.transpose(1, 2, 0) * 255.0), 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+    parsed_clip = unpack_rv1_container(clip_bytes)
+    nal0 = parsed_clip["frames"][0]["nal_bytes"]
+    dec0 = decode_nal_to_frame(codec, nal0, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)
+    nal0_sfu = strip_detail_layer_sfu(nal0)
+
+    frame_psnrs = [round(_psnr(clip_tchw[t], dec_clip["frames_tchw"][t]), 2) for t in range(T)]
+    sfu_frame_psnrs = [round(_psnr(clip_tchw[t], dec_sfu["frames_tchw"][t]), 2) for t in range(T)]
+
+    clip_path = os.path.join(assets_dst, "demo_clip.rv1")
+    with open(clip_path, "wb") as f:
+        f.write(clip_bytes)
+
+    nal0_path = os.path.join(assets_dst, "demo_frame.rv1")
+    with open(nal0_path, "wb") as f:
+        f.write(nal0)
+
+    orig_bgr = cv2.cvtColor(np.clip(np.rint(clip_tchw[0].transpose(1, 2, 0) * 255.0), 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
     cv2.imwrite(os.path.join(assets_dst, "demo_orig.png"), orig_bgr)
 
+    i_bytes = [r["bytes"] for r in dec_clip["reports"] if r["frame_type"] == FRAME_INTRA]
+    p_bytes = [r["bytes"] for r in dec_clip["reports"] if r["frame_type"] != FRAME_INTRA]
+    ip_ratio = float(np.mean(i_bytes)) / max(1.0, float(np.mean(p_bytes))) if p_bytes else 1.0
+    det_prior_params = sum(p.numel() for p in codec.detail_predictor.parameters())
+
     meta = {
-        "version": "1.4.0",
+        "version": "1.5.0",
         "sourceClip": source_name,
-        "width": 1024,
-        "height": 576,
-        "qLevel": round(float(dec["q_level"]), 4),
+        "width": W,
+        "height": H,
+        "numFrames": T,
+        "fps": 12,
+        "qLevel": round(float(args.q_level), 4),
         "detailStep": args.detail_step,
-        "nalBytes": len(nal),
-        "sfuBaseBytes": len(nal_sfu),
-        "bpp": round((len(nal) * 8.0) / (1024 * 576), 4),
-        "sfuBpp": round((len(nal_sfu) * 8.0) / (1024 * 576), 4),
-        "pythonPsnrDb": round(float(psnr_db), 2),
-        "decoderSynthesisParams": 71824,
+        "clipBytes": len(clip_bytes),
+        "sfuClipBytes": len(sfu_clip_bytes),
+        "clipBpp": round((len(clip_bytes) * 8.0) / (T * W * H), 4),
+        "sfuClipBpp": round((len(sfu_clip_bytes) * 8.0) / (T * W * H), 4),
+        "iToPSizeRatio": round(ip_ratio, 2),
+        "nalBytes": len(nal0),
+        "sfuBaseBytes": len(nal0_sfu),
+        "bpp": round((len(nal0) * 8.0) / (W * H), 4),
+        "sfuBpp": round((len(nal0_sfu) * 8.0) / (W * H), 4),
+        "pythonPsnrDb": frame_psnrs[0],
+        "pythonClipPsnrDb": round(float(np.mean(frame_psnrs)), 2),
+        "pythonSfuClipPsnrDb": round(float(np.mean(sfu_frame_psnrs)), 2),
+        "framePsnrsDb": frame_psnrs,
+        "sfuFramePsnrsDb": sfu_frame_psnrs,
+        "decoderSynthesisParams": dec_manifest["totalParameters"],
+        "detailPredictorParams": det_prior_params,
         "clientTotalParams": cli_manifest["totalParameters"],
-        "masterSecretHex": tel["master_secret"].hex(),
-        "provenanceDigestHex": tel["provenance_digest"].hex(),
-        "mldsa65SignatureHex": dec["stc_payload"].hex(),
+        "masterSecretHex": tels[0]["master_secret"].hex(),
+        "provenanceDigestHex": tels[0]["provenance_digest"].hex(),
+        "mldsa65SignatureHex": dec0["stc_payload"].hex(),
         "mldsa65PublicKeyHex": dsa_pk.hex(),
         "segments": {
-            "headerAndKemBytes": tel["header_bytes"],
-            "hyperpriorBytes": tel["seg_hyper_bytes"],
-            "scCharmWf1Wf2Bytes": tel["seg_anchor_bytes"],
-            "scCharmWf3Bytes": tel["seg_non_anchor_bytes"],
-            "detail2dRansBytes": tel["seg_detail_bytes"],
+            "headerAndKemBytes": tels[0]["header_bytes"],
+            "hyperpriorBytes": tels[0]["seg_hyper_bytes"],
+            "scCharmWf1Wf2Bytes": tels[0]["seg_anchor_bytes"],
+            "scCharmWf3Bytes": tels[0]["seg_non_anchor_bytes"],
+            "detail2dRansBytes": tels[0]["seg_detail_bytes"],
         },
     }
     meta_path = os.path.join(assets_dst, "demo_meta.json")
@@ -151,8 +216,10 @@ def main():
         json.dump(meta, f, indent=2)
 
     print(
-        f"[RV1 WebGPU Demo] Built {nal_path} ({len(nal):,} B = {meta['bpp']:.4f} bpp, "
-        f"SFU={len(nal_sfu):,} B, PSNR={meta['pythonPsnrDb']:.2f} dB, STC=VERIFIED)"
+        f"[RV1 v1.5 WebGPU Demo] Built {clip_path} ({T} frames, {len(clip_bytes):,} B = {meta['clipBpp']:.4f} bpp, "
+        f"I/P ratio={ip_ratio:.2f}x, SFU={len(sfu_clip_bytes):,} B, "
+        f"Clip PSNR={meta['pythonClipPsnrDb']:.2f} dB, SFU PSNR={meta['pythonSfuClipPsnrDb']:.2f} dB, "
+        f"Merkle+ML-DSA-65 STC={T}/{T} VERIFIED)"
     )
 
 

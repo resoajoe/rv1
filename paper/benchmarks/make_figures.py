@@ -39,7 +39,7 @@ def main():
     rd = data["exp1_rd_comparison"]
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.2))
     for label, key, marker, color in [
-        ("Resoa-V1 v1.4 (.rv1 + PQC + STC)", "rv1", "o", "#0066CC"),
+        ("Resoa-V1 v1.5 (.rv1 + PQC + Merkle STC)", "rv1", "o", "#0066CC"),
         ("SVT-AV1 v4.3.0 (preset 6, 10-bit)", "svt_av1", "s", "#D95F02"),
         ("x265 / HEVC (medium, 10-bit)", "x265", "^", "#1B9E77"),
         ("VP9 (libvpx-vp9, cpu-used 4)", "vp9", "D", "#7570B3"),
@@ -56,14 +56,14 @@ def main():
     ax1.set_title("Real Held-Out Xiph Video: RGB-PSNR")
     ax1.set_xlabel("Actual Bitrate (bits per pixel, log scale)")
     ax1.set_ylabel("RGB-PSNR (dB)")
-    ax1.legend(loc="lower left", fontsize=8)
 
     ax2.set_xscale("log")
     ax2.set_title("Real Held-Out Xiph Video: MS-SSIM")
     ax2.set_xlabel("Actual Bitrate (bits per pixel, log scale)")
     ax2.set_ylabel("MS-SSIM")
-    ax2.legend(loc="lower left", fontsize=8)
 
+    handles, labels = ax1.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=3, fontsize=8.2, frameon=True, bbox_to_anchor=(0.5, 1.12))
     fig.tight_layout()
     fig.savefig(os.path.join(FIG_DIR, "fig1_rd_curves.png"), bbox_inches="tight")
     plt.close(fig)
@@ -101,7 +101,7 @@ def main():
     idwt_parts = []
     fps_tags = []
     for r in erows:
-        for ftype, tkey in [("I-frame\n(KEM+STC)", "iframe_decode_ms"), ("P-frame\n(steady)", "pframe_decode_ms")]:
+        for ftype, tkey in [("I-frame\n(KEM+DSA)", "iframe_decode_ms"), ("P-frame\n(Merkle STC)", "pframe_decode_ms")]:
             td = r[tkey]
             tot = td["total_end_to_end_ms"]
             idwt = td["inverse_dwt_and_color_ms"]
@@ -170,7 +170,7 @@ def main():
         fig, axes = plt.subplots(1, 3, figsize=(11.5, 3.4))
         for ax, pth, ttl in [
             (axes[0], p_orig, "Real Xiph Camera Frame"),
-            (axes[1], p_auth, "RV1 v1.4 Authorized Decode\n(ML-KEM-768 + ML-DSA-65 Verified)"),
+            (axes[1], p_auth, "RV1 v1.5 Authorized Decode\n(ML-KEM-768 + Merkle/ML-DSA-65 Verified)"),
             (axes[2], p_wrong, f"RV1 Wrong-Key Decode (0 Errors)\nPSNR={sec['wrong_key_psnr_db']} dB, MS-SSIM={sec['wrong_key_ms_ssim']}"),
         ]:
             ax.imshow(Image.open(pth))
@@ -180,7 +180,7 @@ def main():
         fig.savefig(os.path.join(FIG_DIR, "fig5_pqc_visual.png"), bbox_inches="tight")
         plt.close(fig)
 
-    print(f"[RV1 v1.4 Figures] Generated empirical figures in {FIG_DIR}")
+    print(f"[RV1 v1.5 Figures] Generated empirical figures in {FIG_DIR}")
 
 
 if __name__ == "__main__":
