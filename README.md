@@ -4,6 +4,7 @@
 
 [![License: Apache-2.0 + Patent Grant](https://img.shields.io/badge/License-Apache%202.0%20%2B%20Patent%20Grant-blue.svg)](LICENSE)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24963985.svg)](https://doi.org/10.5281/zenodo.24963985)
+[![WebGPU Demo](https://img.shields.io/badge/Live%20Demo-WebGPU%20.rv1%20Player-00b894.svg)](https://resoajoe.github.io/rv1/)
 
 Resoa-V1 (**RV1 v1.4**) is an open-source, clean-room wavelet-conditioned, **unified continuous variable-rate** neural video codec designed to avoid contested block-hybrid codec primitives (QTBT block splits, DCT/DST, sub-pixel FIR interpolation filters, loop filters, CABAC) while integrating **16.0× lower neural decoder GPU memory**, **real-time 4K end-to-end decoding (`28.61 ms` / `35.0 fps` P-frame; `27.19 ms` / `36.8 fps` I-frame w/ full PQC+STC; `12.00 ms` / `83.3 fps` 1080p P-frame on Apple M3 Max)**, a **standalone browser WebGPU `.rv1` player (`docs/index.html`)**, **zero-transcode SFU spatial layer dropping**, **native NIST FIPS-203/204 post-quantum security (`0.000 bits/symbol` theoretical Shannon overhead; `+0.010%` / `+1 B` measured rANS flush variance)**, and **motion- & quality-bound Wet-Paper Syndrome-Trellis cryptographic provenance** into a single binary `.rv1` bitstream.
 
@@ -51,7 +52,7 @@ Resoa-V1 (**RV1 v1.4**) is an open-source, clean-room wavelet-conditioned, **uni
 
 ## Preprint, Interactive WebGPU Demo & Verified Artifacts
 
-- **Standalone Browser WebGPU `.rv1` Player:** [docs/index.html](docs/index.html) (`python3 -m http.server 8000` → `http://localhost:8000/docs/`)
+- **Live Browser WebGPU `.rv1` Player (GitHub Pages):** https://resoajoe.github.io/rv1/ ([docs/index.html](docs/index.html), or locally via `python3 -m http.server 8000` → `http://localhost:8000/docs/`)
 - **Typeset Preprint PDF:** [paper/RV1_Paper_Preprint.pdf](paper/RV1_Paper_Preprint.pdf)
 - **LaTeX Source (IEEE DCC / arXiv):** [paper/rv1_dcc2027.tex](paper/rv1_dcc2027.tex)
 - **arXiv Upload Bundle & Metadata:** [paper/rv1_arxiv_submission.tar.gz](paper/rv1_arxiv_submission.tar.gz) · [paper/arxiv_metadata.txt](paper/arxiv_metadata.txt)
