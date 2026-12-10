@@ -281,27 +281,53 @@ export function computePframeMerkleTag(kAuth, gopAnchorDigest, refFrameDigest, f
   );
 }
 
-export function isGopReferenceFrame(frameIdx, gopSize = 32) {
-  const localIdx = frameIdx % gopSize;
-  return (localIdx % 2) === 0 && localIdx !== (gopSize - 1);
+const _GOP_REFERENCED_CACHE = new Map();
+
+export function validateGopSize(gopSize = 32) {
+  const gs = Number(gopSize) | 0;
+  if (gs < 1 || gs > 256) {
+    throw new Error(`gopSize must be in [1, 256], got ${gopSize}`);
+  }
+  return gs;
 }
 
 export function getGopReference(frameIdx, gopSize = 32) {
-  const localIdx = frameIdx % gopSize;
+  const gs = validateGopSize(gopSize);
+  const localIdx = frameIdx % gs;
   if (localIdx === 0) return null;
-  if (localIdx === 8 || localIdx === 16) return 0;
-  if (localIdx === 24) return 16;
+  if (localIdx % 16 === 0) return Math.max(0, localIdx - 16);
+  if (localIdx % 8 === 0) return localIdx - 8;
   if (localIdx % 8 === 4) return localIdx - 4;
   if (localIdx % 4 === 2) return localIdx - 2;
-  if (localIdx === 31) return 28;
+  if (localIdx % 32 === 31) return localIdx - 3;
   return localIdx - 1;
 }
 
+export function getGopReferencedIndices(gopSize = 32) {
+  const gs = validateGopSize(gopSize);
+  let cached = _GOP_REFERENCED_CACHE.get(gs);
+  if (!cached) {
+    cached = new Set();
+    for (let idx = 1; idx < gs; idx++) {
+      const r = getGopReference(idx, gs);
+      if (r !== null) cached.add(r);
+    }
+    _GOP_REFERENCED_CACHE.set(gs, cached);
+  }
+  return cached;
+}
+
+export function isGopReferenceFrame(frameIdx, gopSize = 32) {
+  const gs = validateGopSize(gopSize);
+  return getGopReferencedIndices(gs).has(frameIdx % gs);
+}
+
 export function computeGopHopDepth(frameIdx, gopSize = 32) {
+  const gs = validateGopSize(gopSize);
   let hops = 0;
-  let cur = frameIdx % gopSize;
+  let cur = frameIdx % gs;
   while (cur !== 0) {
-    const ref = getGopReference(cur, gopSize);
+    const ref = getGopReference(cur, gs);
     if (ref === null || ref >= cur) break;
     cur = ref;
     hops++;

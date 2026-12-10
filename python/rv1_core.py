@@ -372,33 +372,62 @@ class CrossBandDetailPredictor(nn.Module):
 # =====================================================================
 # 4. PHASE-COHERENT 2-SCALE WAVELET MOTION & HIERARCHICAL GOP ALLOCATION
 # =====================================================================
+_GOP_REFERENCED_CACHE: Dict[int, frozenset[int]] = {}
+
+
+def validate_gop_size(gop_size: int) -> int:
+    """Validate closed-GOP pyramid size (1 <= gop_size <= 256 so index-table ref_idx fits uint8)."""
+    gs = int(gop_size)
+    if gs < 1 or gs > 256:
+        raise ValueError(f"gop_size must be in [1, 256], got {gop_size}")
+    return gs
+
+
 def get_gop_reference(frame_idx: int, gop_size: int = 32) -> Optional[int]:
     """
-    Low-Delay Hierarchical Anchor Pyramid (zero B-frame reordering delay, max <= 4 hops).
-    For gop_size=32, returns the causal reference index < frame_idx (or None for I-frame 0).
+    Low-Delay Hierarchical Anchor Pyramid (zero B-frame reordering delay, causal ref < local_idx).
+    Generalized dyadic structure across any `gop_size` in [1, 256] (max <= 4 hops for gop_size=32),
+    guaranteeing every odd frame is a non-referenced leaf and every reference targets an even/key anchor.
     """
-    local_idx = frame_idx % gop_size
+    gs = validate_gop_size(gop_size)
+    local_idx = frame_idx % gs
     if local_idx == 0:
         return None
-    if local_idx in (8, 16):
-        return 0
-    if local_idx == 24:
-        return 16
+    if local_idx % 16 == 0:
+        return max(0, local_idx - 16)
+    if local_idx % 8 == 0:
+        return local_idx - 8
     if local_idx % 8 == 4:
         return local_idx - 4
     if local_idx % 4 == 2:
         return local_idx - 2
-    if local_idx == 31:
-        return 28
+    if local_idx % 32 == 31:
+        return local_idx - 3
     return local_idx - 1
+
+
+def get_gop_referenced_indices(gop_size: int = 32) -> frozenset[int]:
+    """Derive exact set of retained DPB reference frame indices directly from `get_gop_reference`."""
+    gs = validate_gop_size(gop_size)
+    cached = _GOP_REFERENCED_CACHE.get(gs)
+    if cached is None:
+        refs = set()
+        for idx in range(1, gs):
+            r = get_gop_reference(idx, gs)
+            if r is not None:
+                refs.add(r)
+        cached = frozenset(refs)
+        _GOP_REFERENCED_CACHE[gs] = cached
+    return cached
 
 
 def compute_gop_hop_depth(frame_idx: int, gop_size: int = 32) -> int:
     """Compute exact temporal warp hop depth for any frame index in GOP."""
+    gs = validate_gop_size(gop_size)
     hops = 0
-    cur = frame_idx % gop_size
+    cur = frame_idx % gs
     while cur != 0:
-        ref = get_gop_reference(cur, gop_size)
+        ref = get_gop_reference(cur, gs)
         assert ref is not None and ref < cur
         cur = ref
         hops += 1
@@ -406,9 +435,9 @@ def compute_gop_hop_depth(frame_idx: int, gop_size: int = 32) -> int:
 
 
 def is_gop_reference_frame(frame_idx: int, gop_size: int = 32) -> bool:
-    """Return True iff another frame in the GOP references `frame_idx` (even indices in 32-GOP)."""
-    local_idx = frame_idx % gop_size
-    return (local_idx % 2) == 0 and local_idx != (gop_size - 1)
+    """Return True iff at least one subsequent frame in the GOP references `frame_idx`."""
+    gs = validate_gop_size(gop_size)
+    return (frame_idx % gs) in get_gop_referenced_indices(gs)
 
 
 def get_gop_frame_qp(

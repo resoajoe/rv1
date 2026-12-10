@@ -34,7 +34,7 @@ from rv1_bitstream import (
     strip_container_detail_sfu,
     unpack_rv1_container,
 )
-from rv1_core import ResoaV1Codec, compute_gop_hop_depth, is_gop_reference_frame
+from rv1_core import ResoaV1Codec, compute_gop_hop_depth, is_gop_reference_frame, validate_gop_size
 from rv1_native import mldsa65_keygen, mlkem768_keygen
 
 
@@ -54,10 +54,32 @@ def _q_to_detail_step(q_level: float) -> float:
     return 0.175 * ((0.052 / 0.175) ** (q / 3.0))
 
 
-def _load_codec(ckpt_path: Optional[str], device: torch.device) -> ResoaV1Codec:
-    codec = ResoaV1Codec()
-    if ckpt_path and os.path.exists(ckpt_path):
-        state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+def _resolve_checkpoint_path(ckpt_path: Optional[str]) -> Optional[str]:
+    if ckpt_path is not None:
+        if not os.path.isfile(ckpt_path):
+            raise FileNotFoundError(f"Specified RV1 checkpoint does not exist: {ckpt_path}")
+        return ckpt_path
+    ckpt_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "checkpoints")
+    for fname in ("rv1_v15_unified.pt", "rv1_v14_unified.pt", "rv1_q3_high.pt", "rv1_q2_medhigh.pt"):
+        candidate = os.path.join(ckpt_dir, fname)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _load_codec(ckpt_path: Optional[str], device: torch.device, allow_untrained: bool = False) -> ResoaV1Codec:
+    resolved = _resolve_checkpoint_path(ckpt_path)
+    if resolved is None:
+        if not allow_untrained:
+            raise FileNotFoundError(
+                "No trained RV1 checkpoint found in checkpoints/ (expected rv1_v15_unified.pt). "
+                "Train a model with python/rv1_train.py, pass --checkpoint PATH, or pass --allow-untrained for deterministic smoke tests."
+            )
+        torch.manual_seed(0)
+        codec = ResoaV1Codec()
+    else:
+        codec = ResoaV1Codec()
+        state = torch.load(resolved, map_location="cpu", weights_only=True)
         codec.load_state_dict(state["model"] if "model" in state else state)
     codec.to(device).eval()
     return codec
@@ -129,12 +151,9 @@ def cmd_keygen(args: argparse.Namespace) -> None:
 
 
 def cmd_encode(args: argparse.Namespace) -> None:
+    validate_gop_size(args.gop)
     device = _select_device(args.device)
-    default_ckpt = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "checkpoints", "rv1_v15_unified.pt")
-    if not os.path.exists(default_ckpt):
-        default_ckpt = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "checkpoints", "rv1_v14_unified.pt")
-    ckpt_path = args.checkpoint or default_ckpt
-    codec = _load_codec(ckpt_path, device)
+    codec = _load_codec(args.checkpoint, device, allow_untrained=args.allow_untrained)
 
     resize_wh = None
     if args.resize:
@@ -187,11 +206,7 @@ def cmd_encode(args: argparse.Namespace) -> None:
 
 def cmd_decode(args: argparse.Namespace) -> None:
     device = _select_device(args.device)
-    default_ckpt = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "checkpoints", "rv1_v15_unified.pt")
-    if not os.path.exists(default_ckpt):
-        default_ckpt = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "checkpoints", "rv1_v14_unified.pt")
-    ckpt_path = args.checkpoint or default_ckpt
-    codec = _load_codec(ckpt_path, device)
+    codec = _load_codec(args.checkpoint, device, allow_untrained=args.allow_untrained)
 
     stream_bytes = open(args.input, "rb").read()
     kem_sk = open(args.kem_sk, "rb").read() if args.kem_sk else None
@@ -283,6 +298,7 @@ def main() -> None:
     pe.add_argument("--max-frames", type=int, default=32)
     pe.add_argument("--resize", type=str, default=None, help="Optional WxH resize, e.g. 1024x576")
     pe.add_argument("--checkpoint", type=str, default=None)
+    pe.add_argument("--allow-untrained", action="store_true", help="Allow deterministic untrained weights for smoke tests")
     pe.add_argument("--device", type=str, default="auto")
     pe.add_argument("--kem-pk", type=str, default=None)
     pe.add_argument("--dsa-sk", type=str, default=None)
@@ -297,6 +313,7 @@ def main() -> None:
     pd.add_argument("input", type=str)
     pd.add_argument("-o", "--output", type=str, default=None)
     pd.add_argument("--checkpoint", type=str, default=None)
+    pd.add_argument("--allow-untrained", action="store_true", help="Allow deterministic untrained weights for smoke tests")
     pd.add_argument("--device", type=str, default="auto")
     pd.add_argument("--kem-sk", type=str, default=None)
     pd.add_argument("--dsa-pk", type=str, default=None)

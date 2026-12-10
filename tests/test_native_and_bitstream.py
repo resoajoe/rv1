@@ -357,6 +357,57 @@ class TestNativeAndBitstream(unittest.TestCase):
         except RuntimeError:
             pass  # rANS stream sanity check rejection is also valid tamper detection
 
+    def test_cli_checkpoint_validation_and_generalized_gop64(self):
+        """Regression test for PR #5 review: CLI missing-checkpoint rejection & gop_size=64 DPB retention."""
+        import unittest.mock as mock
+        import rv1_cli
+        from rv1_core import get_gop_reference, is_gop_reference_frame
+
+        # 1. Explicit nonexistent checkpoint path must fail immediately
+        with self.assertRaises(FileNotFoundError):
+            rv1_cli._load_codec("/tmp/nonexistent_rv1_ckpt_12345.pt", torch.device("cpu"))
+
+        # 2. Missing default checkpoints in a fresh checkout must fail unless allow_untrained=True
+        with mock.patch.object(rv1_cli, "_resolve_checkpoint_path", return_value=None):
+            with self.assertRaises(FileNotFoundError):
+                rv1_cli._load_codec(None, torch.device("cpu"), allow_untrained=False)
+            c1 = rv1_cli._load_codec(None, torch.device("cpu"), allow_untrained=True)
+            c2 = rv1_cli._load_codec(None, torch.device("cpu"), allow_untrained=True)
+            for p1, p2 in zip(c1.parameters(), c2.parameters()):
+                self.assertTrue(torch.equal(p1, p2))
+
+        # 3. Verify reference graph consistency across arbitrary valid GOP sizes and encode/decode gop_size=64 (>= 33 frames)
+        for gs in (1, 8, 16, 32, 33, 64, 128, 256):
+            for idx in range(1, gs):
+                ref = get_gop_reference(idx, gop_size=gs)
+                self.assertIsNotNone(ref)
+                self.assertLess(ref, idx)
+                self.assertTrue(
+                    is_gop_reference_frame(ref, gop_size=gs),
+                    f"gop_size={gs}: frame {idx} references {ref}, which was not marked as a retained reference!",
+                )
+        with self.assertRaises(ValueError):
+            get_gop_reference(0, gop_size=0)
+        with self.assertRaises(ValueError):
+            get_gop_reference(0, gop_size=300)
+
+        torch.manual_seed(77)
+        codec = ResoaV1Codec().eval()
+        rng = np.random.default_rng(77)
+        frames34 = rng.uniform(0.15, 0.85, size=(34, 3, 128, 128)).astype(np.float32)
+        stream64, _ = encode_video_to_rv1_container(
+            codec,
+            frames34,
+            q_base=1.5,
+            detail_step_base=0.10,
+            gop_size=64,
+            enable_pframe_stc=False,
+            use_rdoq=True,
+        )
+        dec64 = decode_rv1_container(codec, stream64)
+        self.assertEqual(dec64["frames_tchw"].shape, (34, 3, 128, 128))
+        self.assertEqual(dec64["container"]["gop_size"], 64)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

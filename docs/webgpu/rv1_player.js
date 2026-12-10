@@ -19,6 +19,7 @@ import {
   bytesToHex,
   computeGopHopDepth,
   decodeRv1EntropyAndStc,
+  hexToBytes,
   isGopReferenceFrame,
   loadClientWeights,
   quantizeContinuousLumaDetailJs,
@@ -29,6 +30,35 @@ import {
 } from "./rv1_bitstream_web.js";
 
 const UNIFORM_STRIDE = 256; // WebGPU minUniformBufferOffsetAlignment
+
+function _toBytes(val) {
+  if (!val) return null;
+  if (val instanceof Uint8Array) return val;
+  if (typeof val === "string") return hexToBytes(val);
+  return null;
+}
+
+function _bytesEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function _lookupPerGop(mapOrList, gopId, gopOrdinal) {
+  if (!mapOrList) return null;
+  if (mapOrList instanceof Map) {
+    return mapOrList.get(gopId) ?? mapOrList.get(String(gopId)) ?? null;
+  }
+  if (Array.isArray(mapOrList)) {
+    return gopOrdinal < mapOrList.length ? mapOrList[gopOrdinal] : null;
+  }
+  if (typeof mapOrList === "object" && !(mapOrList instanceof Uint8Array)) {
+    return mapOrList[gopId] ?? mapOrList[String(gopId)] ?? null;
+  }
+  return null;
+}
 
 export class Rv1WebGpuDecoder {
   constructor(device, adapterLabel, pipelines, clientWeights, gpuWeights) {
@@ -225,6 +255,12 @@ export class Rv1WebGpuDecoder {
 
     let anchorDigest = null;
     let lastGopId = null;
+    let gopOrdinal = -1;
+    let gop0KemCt = null;
+    let currentGopSecret = null;
+    let currentExpectedSig = null;
+    let currentExpectedDigest = null;
+    let gopSecretMissingReason = null;
     const frames = [];
 
     for (let i = 0; i < container.frames.length; i++) {
@@ -237,16 +273,76 @@ export class Rv1WebGpuDecoder {
         digestRefs.clear();
         anchorDigest = null;
         lastGopId = entry.gopId;
+        gopOrdinal++;
+        gopSecretMissingReason = null;
+
+        const hasPqcHdr = Boolean(entry.flags & 1);
+        const kemCt =
+          hasPqcHdr && entry.nalBytes.length >= 22 + 1088
+            ? entry.nalBytes.subarray(22, 22 + 1088)
+            : null;
+
+        if (typeof options.resolveGopSecret === "function") {
+          currentGopSecret = _toBytes(
+            await options.resolveGopSecret({
+              gopId: entry.gopId,
+              gopOrdinal,
+              kemCiphertext: kemCt,
+              nalBytes: entry.nalBytes,
+            })
+          );
+          if (hasPqcHdr && !currentGopSecret) {
+            gopSecretMissingReason = `Missing decryption secret for GOP #${entry.gopId} from resolveGopSecret`;
+          }
+        } else if (options.gopMasterSecrets != null) {
+          currentGopSecret = _toBytes(_lookupPerGop(options.gopMasterSecrets, entry.gopId, gopOrdinal));
+          if (hasPqcHdr && !currentGopSecret) {
+            gopSecretMissingReason = `Missing decryption secret for GOP #${entry.gopId} in gopMasterSecrets`;
+          }
+        } else if (typeof options.decapsulateKem === "function" && kemCt) {
+          currentGopSecret = _toBytes(await options.decapsulateKem(kemCt, entry.gopId, gopOrdinal));
+          if (!currentGopSecret) {
+            gopSecretMissingReason = `ML-KEM-768 decapsulation returned no secret for GOP #${entry.gopId}`;
+          }
+        } else if (options.masterSecretBytes != null) {
+          if (!hasPqcHdr || options.broadcastMasterSecret === true || gopOrdinal === 0) {
+            currentGopSecret = _toBytes(options.masterSecretBytes);
+            if (gopOrdinal === 0 && kemCt) gop0KemCt = kemCt;
+          } else if (gop0KemCt && kemCt && _bytesEqual(gop0KemCt, kemCt)) {
+            currentGopSecret = _toBytes(options.masterSecretBytes);
+          } else {
+            currentGopSecret = null;
+            gopSecretMissingReason = `Missing decryption secret for GOP #${entry.gopId} (new ML-KEM-768 encapsulation; pass gopMasterSecrets, resolveGopSecret, or decapsulateKem)`;
+          }
+        } else {
+          currentGopSecret = null;
+        }
+
+        currentExpectedSig =
+          options.gopExpectedSignatures != null
+            ? _toBytes(_lookupPerGop(options.gopExpectedSignatures, entry.gopId, gopOrdinal))
+            : gopOrdinal === 0
+              ? _toBytes(options.expectedStcSignatureBytes)
+              : null;
+        currentExpectedDigest =
+          options.gopExpectedDigests != null
+            ? _toBytes(_lookupPerGop(options.gopExpectedDigests, entry.gopId, gopOrdinal))
+            : gopOrdinal === 0
+              ? _toBytes(options.expectedProvenanceDigestBytes)
+              : null;
       }
 
       const isRef = isGopReferenceFrame(entry.frameIdx, gopSize);
       let frameError = null;
       let res = null;
       try {
+        if (gopSecretMissingReason) {
+          throw new Error(gopSecretMissingReason);
+        }
         res = await this.decodeNal(entry.nalBytes, {
-          masterSecretBytes: options.masterSecretBytes || null,
-          expectedStcSignatureBytes: isIntra ? options.expectedStcSignatureBytes || null : null,
-          expectedProvenanceDigestBytes: isIntra ? options.expectedProvenanceDigestBytes || null : null,
+          masterSecretBytes: currentGopSecret,
+          expectedStcSignatureBytes: isIntra ? currentExpectedSig : null,
+          expectedProvenanceDigestBytes: isIntra ? currentExpectedDigest : null,
           gopAnchorDigestBytes: isIntra ? null : anchorDigest,
           refFrameDigestBytes: isIntra ? null : digestRefs.get(entry.refIdx) || null,
           ll1Ref: isIntra ? null : ll1Refs.get(entry.refIdx) || null,

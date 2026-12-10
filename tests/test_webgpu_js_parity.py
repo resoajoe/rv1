@@ -319,6 +319,132 @@ console.log(JSON.stringify({{
             self.assertGreater(parity_psnr, 45.0)
             self.assertLess(mean_diff, 0.0035)
 
+    def test_js_multi_gop_container_per_gop_kem_secrets_and_gop64_graph(self):
+        """Regression test for PR #5 review: per-GOP ML-KEM secret resolution & generalized GOP reference graph in JS."""
+        from rv1_core import get_gop_reference, is_gop_reference_frame
+
+        torch.manual_seed(55)
+        codec = ResoaV1Codec()
+        with torch.no_grad():
+            for m in codec.encoder.modules():
+                if isinstance(m, torch.nn.Conv2d):
+                    m.weight.mul_(1.8)
+            for m in codec.detail_predictor.modules():
+                if isinstance(m, torch.nn.Conv2d):
+                    m.weight.mul_(3.0)
+        codec = codec.half().float().eval()
+        kem_pk, kem_sk = mlkem768_keygen()
+        dsa_pk, dsa_sk = mldsa65_keygen()
+
+        rng = np.random.default_rng(55)
+        frames = rng.uniform(0.2, 0.8, size=(4, 3, 512, 512)).astype(np.float32)
+        # gop_size=2 => 2 distinct GOPs (gop_id=1 on frames 0..1, gop_id=2 on frames 2..3), each with fresh ML-KEM-768 encapsulation!
+        container_bytes, tels = encode_video_to_rv1_container(
+            codec,
+            frames,
+            q_base=2.2,
+            detail_step_base=0.05,
+            gop_size=2,
+            pqc_kem_pk=kem_pk,
+            pqc_dsa_sk=dsa_sk,
+            pqc_dsa_pk=dsa_pk,
+            enable_pframe_stc=True,
+            use_rdoq=True,
+        )
+        self.assertNotEqual(tels[0]["master_secret"], tels[2]["master_secret"])
+        py_dec = decode_rv1_container(codec, container_bytes, pqc_kem_sk=kem_sk)
+        for rep in py_dec["reports"]:
+            self.assertTrue(rep["provenance_verified"])
+
+        sig_gop1 = decode_nal_to_frame(codec, py_dec["container"]["frames"][0]["nal_bytes"], pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)["stc_payload"].hex()
+        sig_gop2 = decode_nal_to_frame(codec, py_dec["container"]["frames"][2]["nal_bytes"], pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)["stc_payload"].hex()
+
+        py_gop64_refs = [get_gop_reference(i, 64) for i in range(64)]
+        py_gop64_isref = [is_gop_reference_frame(i, 64) for i in range(64)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_p = os.path.join(tmp, "client_f16.bin")
+            json_p = os.path.join(tmp, "client_f16.json")
+            rv1v_p = os.path.join(tmp, "multigop.rv1")
+            export_full_client_to_webgpu(codec, bin_p, json_p, dtype="float16")
+            with open(rv1v_p, "wb") as f:
+                f.write(container_bytes)
+
+            js_bitstream_url = "file://" + os.path.join(ROOT_DIR, "runtime", "webgpu", "rv1_bitstream_web.js")
+            js_player_url = "file://" + os.path.join(ROOT_DIR, "runtime", "webgpu", "rv1_player.js")
+
+            node_script = f"""
+import fs from "node:fs";
+import {{
+  getGopReference,
+  hexToBytes,
+  isGopReferenceFrame,
+  loadClientWeights,
+}} from {json.dumps(js_bitstream_url)};
+import {{ Rv1WebGpuDecoder }} from {json.dumps(js_player_url)};
+
+const binBuf = fs.readFileSync({json.dumps(bin_p)});
+const ab = binBuf.buffer.slice(binBuf.byteOffset, binBuf.byteOffset + binBuf.byteLength);
+const manifest = JSON.parse(fs.readFileSync({json.dumps(json_p)}, "utf8"));
+const weights = loadClientWeights(ab, manifest);
+const dec = new Rv1WebGpuDecoder(null, "Node Multi-GOP Test", null, weights, null);
+const clipBytes = new Uint8Array(fs.readFileSync({json.dumps(rv1v_p)}));
+
+const gopSecrets = {{
+  "1": {json.dumps(tels[0]["master_secret"].hex())},
+  "2": {json.dumps(tels[2]["master_secret"].hex())},
+}};
+const gopSigs = {{
+  "1": {json.dumps(sig_gop1)},
+  "2": {json.dumps(sig_gop2)},
+}};
+const gopDigs = {{
+  "1": {json.dumps(tels[0]["provenance_digest"].hex())},
+  "2": {json.dumps(tels[2]["provenance_digest"].hex())},
+}};
+
+// 1. Multi-GOP decode with per-GOP secrets & signatures
+const resOk = await dec.decodeContainer(clipBytes, {{
+  gopMasterSecrets: gopSecrets,
+  gopExpectedSignatures: gopSigs,
+  gopExpectedDigests: gopDigs,
+}});
+
+// 2. Multi-GOP decode via decapsulateKem callback
+const resKem = await dec.decodeContainer(clipBytes, {{
+  decapsulateKem: async (_ctBytes, gopId) => hexToBytes(gopSecrets[String(gopId)]),
+  gopExpectedSignatures: gopSigs,
+  gopExpectedDigests: gopDigs,
+}});
+
+// 3. Single masterSecretBytes must succeed on GOP #1 and explicitly fail GOP #2 (not silently reuse GOP #1 secret!)
+const resStale = await dec.decodeContainer(clipBytes, {{
+  masterSecretBytes: hexToBytes(gopSecrets["1"]),
+  expectedStcSignatureBytes: hexToBytes(gopSigs["1"]),
+  expectedProvenanceDigestBytes: hexToBytes(gopDigs["1"]),
+}});
+
+const jsGop64Refs = Array.from({{ length: 64 }}, (_, i) => getGopReference(i, 64));
+const jsGop64IsRef = Array.from({{ length: 64 }}, (_, i) => isGopReferenceFrame(i, 64));
+
+console.log(JSON.stringify({{
+  okVerified: resOk.frames.map((f) => f.provenanceVerified),
+  kemVerified: resKem.frames.map((f) => f.provenanceVerified),
+  staleVerified: resStale.frames.map((f) => f.provenanceVerified),
+  staleGop2Err: resStale.frames[2].error,
+  jsGop64Refs,
+  jsGop64IsRef,
+}}));
+"""
+            out = subprocess.check_output(["node", "--input-type=module", "-e", node_script], text=True)
+            info = json.loads(out.strip().splitlines()[-1])
+            self.assertEqual(info["okVerified"], [True, True, True, True])
+            self.assertEqual(info["kemVerified"], [True, True, True, True])
+            self.assertEqual(info["staleVerified"], [True, True, False, False])
+            self.assertIn("Missing decryption secret for GOP #2", info["staleGop2Err"])
+            self.assertEqual(info["jsGop64Refs"], py_gop64_refs)
+            self.assertEqual(info["jsGop64IsRef"], py_gop64_isref)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

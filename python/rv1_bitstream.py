@@ -41,6 +41,7 @@ from rv1_core import (
     rdoq_gaussian_quantize,
     rgb_to_ycbcr,
     scale_indices_to_sigmas_torch,
+    validate_gop_size,
 )
 from rv1_native import (
     inv_dwt_2level_v13_mt,
@@ -1051,6 +1052,7 @@ def pack_rv1_container(
     Mux a causal sequence of binary `RV1\\x00` NAL units into a seekable `RV1V` v1.5 stream container
     with an O(1) Frame Index Table and optional embedded FIPS-204 ML-DSA-65 verification public key.
     """
+    gop_size = validate_gop_size(gop_size)
     dsa_bytes = pqc_dsa_pk if pqc_dsa_pk is not None else b""
     meta_bytes = json.dumps(metadata, separators=(",", ":")).encode("utf-8") if metadata else b""
 
@@ -1264,6 +1266,7 @@ def encode_video_to_rv1_container(
     metadata: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bytes, List[Dict[str, Any]]]:
     """Encode a `[T, 3, H, W]` float32 `[0, 1]` clip into a seekable `RV1V` container with per-frame Merkle STC."""
+    gop_size = validate_gop_size(gop_size)
     T, _, H, W = frames_tchw.shape
     nals: List[bytes] = []
     telemetries: List[Dict[str, Any]] = []

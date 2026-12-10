@@ -173,6 +173,20 @@ def main():
     ip_ratio = float(np.mean(i_bytes)) / max(1.0, float(np.mean(p_bytes))) if p_bytes else 1.0
     det_prior_params = sum(p.numel() for p in codec.detail_predictor.parameters())
 
+    gop_secrets_hex = {}
+    gop_digests_hex = {}
+    gop_sigs_hex = {}
+    for entry, tel in zip(parsed_clip["frames"], tels):
+        if entry["frame_type"] == FRAME_INTRA or entry["frame_idx"] == 0:
+            gid_str = str(entry["gop_id"])
+            if tel.get("master_secret") is not None:
+                gop_secrets_hex[gid_str] = tel["master_secret"].hex()
+            if tel.get("provenance_digest") is not None:
+                gop_digests_hex[gid_str] = tel["provenance_digest"].hex()
+            dec_kf = decode_nal_to_frame(codec, entry["nal_bytes"], pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)
+            if dec_kf.get("stc_payload") is not None:
+                gop_sigs_hex[gid_str] = dec_kf["stc_payload"].hex()
+
     meta = {
         "version": "1.5.0",
         "sourceClip": source_name,
@@ -203,6 +217,9 @@ def main():
         "provenanceDigestHex": tels[0]["provenance_digest"].hex(),
         "mldsa65SignatureHex": dec0["stc_payload"].hex(),
         "mldsa65PublicKeyHex": dsa_pk.hex(),
+        "gopMasterSecretsHex": gop_secrets_hex,
+        "gopProvenanceDigestsHex": gop_digests_hex,
+        "gopSignaturesHex": gop_sigs_hex,
         "segments": {
             "headerAndKemBytes": tels[0]["header_bytes"],
             "hyperpriorBytes": tels[0]["seg_hyper_bytes"],

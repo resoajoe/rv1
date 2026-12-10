@@ -681,8 +681,11 @@
 
       const opts = {
         masterSecretBytes: secretAuth,
+        gopMasterSecrets: isDemo ? demoMeta.gopMasterSecretsHex || null : null,
         expectedStcSignatureBytes: expSig,
+        gopExpectedSignatures: isDemo ? demoMeta.gopSignaturesHex || null : null,
         expectedProvenanceDigestBytes: expDig,
+        gopExpectedDigests: isDemo ? demoMeta.gopProvenanceDigestsHex || null : null,
         sfuDropDetail: false,
       };
 
@@ -690,6 +693,8 @@
         opts.sfuDropDetail = true;
       } else if (mode === "wrong") {
         opts.masterSecretBytes = new Uint8Array(32).fill(0xde);
+        opts.gopMasterSecrets = null;
+        opts.broadcastMasterSecret = true;
       } else if (mode === "tamper") {
         const tInfo = buildTamperedStream(baseStream);
         activeInput = tInfo.stream;
