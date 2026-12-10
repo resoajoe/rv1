@@ -1,23 +1,28 @@
 """
-Resoa-V1 (RV1) v1.4 Binary NAL Bitstream Encoder, Decoder, and Zero-Transcode SFU Layer Dropper.
+Resoa-V1 (RV1) v1.5 Binary NAL Bitstream, Bayesian RDOQ, Per-Frame Merkle STC,
+Seekable Multi-Frame RV1V Video Container, and Zero-Transcode SFU Layer Dropper.
 
-v1.4 Upgrades:
-  - 96-channel H/16 latent + 3-Wavefront SC-ChARM spatial-channel context coding
-  - Phase-coherent 2-scale LL1 motion + H/16 temporal entropy context conditioning
-  - Continuous 64-level variable-rate quality index (`q_u6` in [0..63] => q in [0.0, 3.0]) packed
-    into `frame_type` bits[7:2] (0 extra header bytes; 1 unified 143.6 KB FP16 decoder model!)
-  - 4:2:0 Wavelet Luma Level-1 Detail + C++17 8x8 Zero-Tile & Orientation-Aware 4-Context 14-bit rANS
-  - Motion- & quality-bound GOP-anchor-chained ML-DSA-65 provenance digest + C++17 Viterbi STC (h=7)
+v1.5 Upgrades:
+  - Closed-form Encoder-Only Bayesian RDOQ across SC-ChARM wavefronts, motion `v`, and hyperprior `z`
+  - 8x8 Zero-Tile RDO Gate on 4:2:0 Level-1 luma detail subbands (`0xD2` format-compatible)
+  - 1,428-param CrossBandDetailPredictor (`b_hat -> LH1_Y, HL1_Y, HH1_Y` prior) active in both
+    full decoding and zero-transcode SFU Segment-3 drops
+  - Full-GOP Per-Frame Provenance: Keyframe FIPS-204 ML-DSA-65 (3,309 B) + P-Frame Causal-DAG
+    32-byte SHAKE-256 Merkle Authenticator embedded via Wet-Paper Viterbi STC (h=7) across all 4 detail modes
+  - Seekable Multi-Frame `RV1V` Stream Container with O(1) GOP/Frame Index Table
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import hmac
+import json
+import math
 import os
 import struct
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -27,11 +32,16 @@ from rv1_core import (
     decrypt_hyperprior_symbols,
     derive_gop_subkeys,
     encrypt_hyperprior_symbols,
+    get_gop_frame_qp,
+    get_gop_reference,
+    is_gop_reference_frame,
     log_sigmas_to_scale_indices_torch,
     pad_to_multiple,
-    quantize_detail_subbands,
+    q_level_to_lambda,
+    rdoq_gaussian_quantize,
     rgb_to_ycbcr,
-    sigmas_to_scale_indices_torch,
+    scale_indices_to_sigmas_torch,
+    validate_gop_size,
 )
 from rv1_native import (
     inv_dwt_2level_v13_mt,
@@ -43,7 +53,6 @@ from rv1_native import (
     rans_decode_checkerboard_idx_mt,
     rans_decode_detail_2d_mt,
     rans_decode_gaussian_idx_mt,
-    rans_decode_gaussian_mt,
     rans_encode_checkerboard_idx_mt,
     rans_encode_detail_2d_mt,
     rans_encode_gaussian_mt,
@@ -53,9 +62,13 @@ from rv1_stc import embed_wet_paper_stc_subbands, extract_wet_paper_stc_subbands
 _DETAIL_BG_POOL = ThreadPoolExecutor(max_workers=1)
 
 RV1_MAGIC = b"RV1\x00"
-RV1_VERSION = 3  # v1.4 wire version stored in flags bits[7:6]
+RV1_CONTAINER_MAGIC = b"RV1V"
+RV1_CONTAINER_VERSION = 1
+RV1_VERSION = 3  # Wire NAL version stored in flags bits[7:6]
 CHROMA_DETAIL_SCALE = 2.0
 DETAIL_CHANNELS_V14 = 3  # 4:2:0 wavelet luma detail: (LH1_Y, HL1_Y, HH1_Y)
+PFRAME_MERKLE_TAG_LEN = 32
+MLDSA65_SIG_LEN = 3309
 
 FLAG_PQC_HDR = 1 << 0
 FLAG_HAS_MOTION = 1 << 1
@@ -63,6 +76,10 @@ FLAG_HAS_DETAIL = 1 << 2
 FLAG_HAS_STC = 1 << 3
 FLAG_DETAIL_INTER = 1 << 4
 FLAG_DETAIL_FLOW_WARP = 1 << 5
+
+CONTAINER_FLAG_PQC_ENCRYPTED = 1 << 0
+CONTAINER_FLAG_HAS_DSA_PUBKEY = 1 << 1
+CONTAINER_FLAG_MERKLE_STC = 1 << 2
 
 FRAME_INTRA = 0
 FRAME_ANCHOR_P = 1
@@ -74,6 +91,12 @@ PQC_HDR_SIZE = 1088 + 12  # ML-KEM-768 ciphertext (1088B) + 12B nonce
 OFFSET_TBL_FMT = "<5I"  # 20 bytes: hyper, motion, anchor(wf1+wf2), non_anchor(wf3), detail
 OFFSET_TBL_SIZE = struct.calcsize(OFFSET_TBL_FMT)
 WF3_NONCE_TAG = 0x3333333333333333
+
+# RV1V Container Header (28 bytes) + Index Entry (16 bytes)
+CONTAINER_HDR_FMT = "<4sBBHHHHHI B3s HH"
+CONTAINER_HDR_SIZE = struct.calcsize(CONTAINER_HDR_FMT)
+CONTAINER_IDX_FMT = "<IIHHBBH"
+CONTAINER_IDX_SIZE = struct.calcsize(CONTAINER_IDX_FMT)
 
 
 def pack_frame_type_and_q(frame_type: int, q_level: float) -> Tuple[int, float]:
@@ -102,7 +125,7 @@ def _compute_provenance_digest(
     gop_anchor_digest: Optional[bytes] = None,
 ) -> bytes:
     """
-    v1.4 Cryptographically bound provenance digest:
+    Cryptographically bound provenance digest:
     Authenticates header geometry, packed variable-rate quality index, GOP anchor chain digest,
     hyperprior, P-frame motion stream (seg_motion), and all 3 SC-ChARM base residual wavefronts,
     while remaining 100% invariant under SFU Segment 3 truncation.
@@ -119,6 +142,31 @@ def _compute_provenance_digest(
     return h.digest()
 
 
+def compute_pframe_merkle_tag(
+    k_auth: bytes,
+    gop_anchor_digest: bytes,
+    ref_frame_digest: Optional[bytes],
+    frame_digest: bytes,
+) -> bytes:
+    """
+    v1.5 32-byte (256-bit) Post-Quantum Causal-DAG Merkle Authenticator for P-frames.
+    Binds the P-frame digest to both the ML-DSA-65-signed GOP keyframe anchor digest AND
+    its immediate causal GOP reference frame's digest, catching frame drops, reordering,
+    cross-GOP splicing, or 1-bit base/stego tampering.
+    """
+    anchor = gop_anchor_digest if (gop_anchor_digest and len(gop_anchor_digest) == 32) else (b"\x00" * 32)
+    ref_d = ref_frame_digest if (ref_frame_digest and len(ref_frame_digest) == 32) else anchor
+    payload = b"RV1_MERKLE_DAG_V1_5|" + k_auth + anchor + ref_d + frame_digest
+    return hashlib.shake_256(payload).digest(PFRAME_MERKLE_TAG_LEN)
+
+
+def _derive_frame_steg_key(k_steg_base: bytes, frame_idx: int) -> bytes:
+    """Frame-unique steganographic coprime cover key (Frame 0 preserves v1.4 base k_steg compatibility)."""
+    if frame_idx == 0:
+        return k_steg_base
+    return hashlib.shake_256(k_steg_base + b"|F|" + int(frame_idx).to_bytes(4, "little")).digest(32)
+
+
 def _quantize_continuous_luma_detail_np(detail_3: np.ndarray, step: float, deadzone: float = 0.55) -> np.ndarray:
     """Fast vectorized dead-zone quantization of [3, H/2, W/2] luma detail residual (LH1_Y, HL1_Y, HH1_Y)."""
     scales = np.array([step, step, step * 1.35], dtype=np.float32)[:, None, None]
@@ -126,6 +174,83 @@ def _quantize_continuous_luma_detail_np(detail_3: np.ndarray, step: float, deadz
     q = np.rint(w)
     q[np.abs(w) < deadzone] = 0.0
     return q.astype(np.int32)
+
+
+def _quantize_rdoq_luma_detail_np(
+    res_3: np.ndarray,
+    step: float,
+    q_level: float,
+    use_rdoq: bool = True,
+    preserve_stc_cover: bool = False,
+) -> np.ndarray:
+    """
+    v1.5 Rate-Adaptive Dead-Zone + Vectorized 8x8 Zero-Tile RDO Gate for 4:2:0 Level-1 Detail.
+    Prunes isolated noisy 8x8 camera-grain tiles whose 0xD2 tile-open + rANS bit cost exceeds
+    Lambda(q) * biorthogonal wavelet energy gain, requiring zero decoder changes.
+    """
+    if not use_rdoq:
+        return _quantize_continuous_luma_detail_np(res_3, step, deadzone=0.55)
+
+    # Smoothly widen dead-zone at low rates and tighten at high rates
+    qn = max(0.0, min(3.0, float(q_level)))
+    dz = 0.68 - 0.045 * qn  # 0.68 at q=0.0 -> 0.545 at q=3.0
+    scales = np.array([step, step, step * 1.35], dtype=np.float32)[:, None, None]
+    w = res_3 / scales
+    q = np.rint(w)
+    q[np.abs(w) < dz] = 0.0
+    q_i32 = q.astype(np.int32)
+
+    C, H2, W2 = q_i32.shape
+    if (H2 & 7) != 0 or (W2 & 7) != 0:
+        return q_i32
+
+    # Vectorized 8x8 tile RDO check: J(keep) = est_bits + lambda_w * err_keep vs J(zero) = 0.15 + lambda_w * err_zero
+    th, tw = H2 // 8, W2 // 8
+    qt = q_i32.reshape(C, th, 8, tw, 8)
+    rt = res_3.reshape(C, th, 8, tw, 8)
+    st = scales.reshape(C, 1, 1, 1, 1)
+
+    nz = np.count_nonzero(qt, axis=(2, 4))  # [C, th, tw]
+    # Biorthogonal LeGall 5/3 synthesis energy weights: LH1/HL1 ~ 0.5, HH1 ~ 0.25
+    band_energy_w = np.array([0.52, 0.52, 0.28], dtype=np.float32)[:, None, None]
+    lmbda_d = q_level_to_lambda(qn) * (255.0 ** 2) * 0.26 * band_energy_w
+
+    rec_err = rt - qt.astype(np.float32) * st
+    sse_zero = np.sum(rt * rt, axis=(2, 4))
+    sse_keep = np.sum(rec_err * rec_err, axis=(2, 4))
+    mse_saved = np.maximum(sse_zero - sse_keep, 0.0)
+
+    # Opening a non-zero 8x8 tile in 0xD2 costs ~5.5 bits tile header/context + ~3.4 bits per nonzero symbol
+    est_bits = 5.5 + 3.4 * nz.astype(np.float32)
+    prune_mask = (nz > 0) & (est_bits > lmbda_d * mse_saved)
+
+    if preserve_stc_cover:
+        # On 3,309-byte ML-DSA-65 keyframes, only prune single-spike tiles on LH1/HL1 so dry cover stays abundant
+        prune_mask[0] &= (nz[0] <= 1)
+        prune_mask[1] &= (nz[1] <= 1)
+
+    if np.any(prune_mask):
+        keep_mask = (~prune_mask)[:, :, None, :, None]
+        qt = np.where(keep_mask, qt, 0)
+        q_i32 = qt.reshape(C, H2, W2)
+
+    return q_i32
+
+
+def _dequantize_luma_detail_np(q_3: np.ndarray, step: float) -> np.ndarray:
+    scales = np.array([step, step, step * 1.35], dtype=np.float32)[:, None, None]
+    return q_3.astype(np.float32) * scales
+
+
+def _estimate_detail_wire_cost(q_3: np.ndarray) -> float:
+    """Fast proxy of 0xD2 8x8 tile + symbol entropy cost for 4-way detail mode selection."""
+    C, H2, W2 = q_3.shape
+    nz_syms = int(np.count_nonzero(q_3))
+    if (H2 & 7) == 0 and (W2 & 7) == 0:
+        qt = q_3.reshape(C, H2 // 8, 8, W2 // 8, 8)
+        nz_tiles = int(np.count_nonzero(np.any(qt != 0, axis=(2, 4))))
+        return 1.65 * nz_tiles + 1.0 * nz_syms
+    return float(nz_syms)
 
 
 @torch.no_grad()
@@ -145,11 +270,15 @@ def encode_frame_to_nal(
     pqc_dsa_sk: Optional[bytes] = None,
     stc_payload_override: Optional[bytes] = None,
     gop_anchor_digest: Optional[bytes] = None,
+    ref_frame_digest: Optional[bytes] = None,
+    enable_pframe_stc: bool = False,
     q_level: Optional[float] = None,
+    use_rdoq: bool = True,
 ) -> Tuple[bytes, torch.Tensor, Dict[str, Any]]:
     """
-    Encode a single RGB frame [1, 3, H, W] in [0, 1] into a binary RV1 v1.4 NAL packet.
-    Supports continuous variable-rate quality `q_level` in [0.0, 3.0] from a single unified checkpoint.
+    Encode a single RGB frame [1, 3, H, W] in [0, 1] into a binary RV1 v1.5 NAL packet.
+    Supports continuous variable-rate quality `q_level` in [0.0, 3.0], Bayesian RDOQ,
+    CrossBandDetailPredictor, and full-GOP Per-Frame Merkle + ML-DSA-65 Wet-Paper STC provenance.
     """
     codec.eval()
     param = next(codec.parameters())
@@ -191,7 +320,7 @@ def encode_frame_to_nal(
     LL2, LH2, HL2, HH2 = codec.dwt(LL1)
     b_t = torch.cat([LL2, LH2, HL2, HH2], dim=1)
 
-    # 3. Phase-Coherent 2-Scale LL1 Wavelet Motion + Temporal Entropy Context
+    # 3. Phase-Coherent 2-Scale LL1 Wavelet Motion + Deblur Refiner + Temporal Entropy Context
     seg_motion = b""
     flow_half: Optional[torch.Tensor] = None
     if y_ref_hat is None:
@@ -202,7 +331,13 @@ def encode_frame_to_nal(
         flags |= FLAG_HAS_MOTION
         ll1_ref_d = y_ref_hat.to(device=device, dtype=dtype)
         v_scaled = codec.motion.encode(LL1, ll1_ref_d) * gv_enc
-        v_int = torch.round(v_scaled.float()).to(torch.int32).cpu().numpy()[0]
+        v_sidx_t = log_sigmas_to_scale_indices_torch(codec.motion.v_log_scale)
+        v_sig_q = scale_indices_to_sigmas_torch(v_sidx_t)
+        if use_rdoq:
+            v_q = rdoq_gaussian_quantize(v_scaled, v_sig_q, gv_dec, q_quant, kappa=0.14)
+        else:
+            v_q = torch.round(v_scaled.float())
+        v_int = v_q.to(torch.int32).cpu().numpy()[0]
         v_sigma = torch.exp(torch.clamp(codec.motion.v_log_scale.float(), min=-2.2, max=3.6))
         v_sigma_np = v_sigma.expand_as(v_scaled).cpu().numpy()[0]
         seg_motion = rans_encode_gaussian_mt(v_int, v_sigma_np, num_stripes=4)
@@ -215,7 +350,13 @@ def encode_frame_to_nal(
 
     z_mean_d = codec.z_mean.to(device=device, dtype=dtype)
     z_centered = codec.hyper.encode(r_scaled) - z_mean_d
-    z_int = torch.round(z_centered.float()).to(torch.int32).cpu().numpy()[0]
+    z_sidx_t = log_sigmas_to_scale_indices_torch(codec.z_log_scale)
+    z_sig_q = scale_indices_to_sigmas_torch(z_sidx_t)
+    if use_rdoq:
+        z_q = rdoq_gaussian_quantize(z_centered, z_sig_q, None, q_quant, kappa=0.065)
+    else:
+        z_q = torch.round(z_centered.float())
+    z_int = z_q.to(torch.int32).cpu().numpy()[0]
     z_sigma = torch.exp(torch.clamp(codec.z_log_scale.float(), min=-2.2, max=3.6)).expand_as(z_centered).cpu().numpy()[0]
     z_int_wire = encrypt_hyperprior_symbols(z_int, subkeys["k_enc"], frame_idx) if subkeys else z_int
     seg_hyper = rans_encode_gaussian_mt(z_int_wire, z_sigma, num_stripes=4)
@@ -224,7 +365,7 @@ def encode_frame_to_nal(
     phi = codec.hyper.decode(z_hat)
     psi = codec.context.fuse_prior(phi, temp_ent_ctx)
 
-    # 5. 3-Wavefront SC-ChARM Spatial-Channel Quantization & Fused 8-Stripe rANS
+    # 5. 3-Wavefront SC-ChARM Spatial-Channel RDOQ & Fused 8-Stripe rANS
     hc = codec.latent_ch // 2
     r_a = r_scaled[:, :hc]
     r_b = r_scaled[:, hc:]
@@ -232,19 +373,37 @@ def encode_frame_to_nal(
 
     # Wavefront 1: Slice A Even (conditioned on phi)
     mu_a1, sidx_wf1_t = codec.context.predict_wf1_idx(phi)
-    rbar_a1 = torch.round((r_a - mu_a1).float())
+    if use_rdoq:
+        rbar_a1 = rdoq_gaussian_quantize(
+            r_a - mu_a1, scale_indices_to_sigmas_torch(sidx_wf1_t), g_dec[:, :hc], q_quant, kappa=0.24
+        )
+    else:
+        rbar_a1 = torch.round((r_a - mu_a1).float())
     ra_even_masked = (rbar_a1.to(dtype) + mu_a1) * even_mask
 
     # Wavefront 2: Slice A Odd + Slice B Even
     mu_a2, mu_b1, sidx_wf2_t = codec.context.predict_wf2_idx(ra_even_masked, psi)
-    rbar_a2 = torch.round((r_a - mu_a2).float())
-    rbar_b1 = torch.round((r_b - mu_b1).float())
+    if use_rdoq:
+        rbar_a2 = rdoq_gaussian_quantize(
+            r_a - mu_a2, scale_indices_to_sigmas_torch(sidx_wf2_t[:, :hc]), g_dec[:, :hc], q_quant, kappa=0.24
+        )
+        rbar_b1 = rdoq_gaussian_quantize(
+            r_b - mu_b1, scale_indices_to_sigmas_torch(sidx_wf2_t[:, hc:]), g_dec[:, hc:], q_quant, kappa=0.24
+        )
+    else:
+        rbar_a2 = torch.round((r_a - mu_a2).float())
+        rbar_b1 = torch.round((r_b - mu_b1).float())
     ra_full_hat = ra_even_masked + (rbar_a2.to(dtype) + mu_a2) * odd_mask
     rb_even_masked = (rbar_b1.to(dtype) + mu_b1) * even_mask
 
     # Wavefront 3: Slice B Odd
     mu_b2, sidx_wf3_t = codec.context.predict_wf3_idx(ra_full_hat, rb_even_masked, psi)
-    rbar_b2 = torch.round((r_b - mu_b2).float())
+    if use_rdoq:
+        rbar_b2 = rdoq_gaussian_quantize(
+            r_b - mu_b2, scale_indices_to_sigmas_torch(sidx_wf3_t), g_dec[:, hc:], q_quant, kappa=0.24
+        )
+    else:
+        rbar_b2 = torch.round((r_b - mu_b2).float())
     rb_full_hat = rb_even_masked + (rbar_b2.to(dtype) + mu_b2) * odd_mask
 
     r_hat_scaled = torch.cat([ra_full_hat, rb_full_hat], dim=1)
@@ -275,92 +434,134 @@ def encode_frame_to_nal(
         seg_hyper, seg_motion, seg_anchor, seg_non_anchor, gop_anchor_digest,
     )
 
-    # 6. 4:2:0 Luma Level-1 Detail + 3-Way Adaptive Intra / Static-Inter / Y-Warp + C++17 Viterbi STC
+    # 6. Reconstruct Base `b_hat` & CrossBandDetailPredictor Prior `d_base_pred`
+    b_hat = b_pred + codec.decoder(r_hat_scaled * g_dec)
+    b_hat_np = b_hat.float().cpu().numpy()[0]
+    d_base_pred_np = codec.detail_predictor(b_hat).float().cpu().numpy()[0]  # [3, H/2, W/2]
+
+    # 7. 4:2:0 Luma Level-1 Detail + 4-Way Adaptive Prior/Inter/Warp + Full-GOP Merkle/ML-DSA-65 STC
     seg_detail = b""
     stc_stats: Dict[str, float] = {}
     stc_payload_len = 0
-    q_detail_out: Optional[np.ndarray] = None
-    pred_detail_used: Optional[np.ndarray] = None
-    detail_mode = "none"
+    q_detail_for_idwt: Optional[np.ndarray] = None
+    pred_detail_used: Optional[np.ndarray] = d_base_pred_np
+    q_dpb: Optional[np.ndarray] = None
+    detail_mode = "sfu_base_prior"
 
     if include_detail and detail_step > 0.0:
         flags |= FLAG_HAS_DETAIL
         lh1_y_np = LH1[:, 0:1].float().cpu().numpy()[0]
         hl1_y_np = HL1[:, 0:1].float().cpu().numpy()[0]
         hh1_y_np = HH1[:, 0:1].float().cpu().numpy()[0]
-        qLH1, qHL1, qHH1 = quantize_detail_subbands(
-            LH1.float(), HL1.float(), HH1.float(), detail_step, luma_only_420=True
-        )
-        qlh1_np = qLH1.to(torch.int32).cpu().numpy()[0]
-        qhl1_np = qHL1.to(torch.int32).cpu().numpy()[0]
-        qhh1_np = qHH1.to(torch.int32).cpu().numpy()[0]
+        raw_3 = np.concatenate([lh1_y_np, hl1_y_np, hh1_y_np], axis=0)
 
         payload_to_embed: Optional[bytes] = None
         if stc_payload_override is not None:
             payload_to_embed = stc_payload_override
         elif pqc_dsa_sk is not None and subkeys is not None:
             payload_to_embed = mldsa65_sign(pqc_dsa_sk, frame_digest)
+        elif enable_pframe_stc and raw_ft != FRAME_INTRA and subkeys is not None and gop_anchor_digest is not None:
+            payload_to_embed = compute_pframe_merkle_tag(
+                subkeys["k_auth"], gop_anchor_digest, ref_frame_digest, frame_digest
+            )
 
+        need_large_cover = payload_to_embed is not None and len(payload_to_embed) > 256
+
+        # Mode (0, 0): Cross-band neural base prior residual (`d_base_pred`)
+        res_base = raw_3 - d_base_pred_np
+        best_wire = _quantize_rdoq_luma_detail_np(
+            res_base, detail_step, q_quant, use_rdoq=use_rdoq, preserve_stc_cover=need_large_cover
+        )
+        best_cost = _estimate_detail_wire_cost(best_wire)
+        best_res_for_stc = res_base
+        pred_detail_used = d_base_pred_np
+        detail_mode = "intra_base_prior"
+
+        # Mode (1, 0): Static inter delta against previous frame's full quantized subband
+        if not need_large_cover and q_detail_ref is not None and q_detail_ref.shape == raw_3.shape:
+            ref_cont = _dequantize_luma_detail_np(q_detail_ref, detail_step)
+            res_static = raw_3 - ref_cont
+            static_diff = _quantize_rdoq_luma_detail_np(
+                res_static, detail_step, q_quant, use_rdoq=use_rdoq, preserve_stc_cover=False
+            )
+            static_cost = _estimate_detail_wire_cost(static_diff)
+            if static_cost < best_cost:
+                best_wire = static_diff
+                best_cost = static_cost
+                best_res_for_stc = res_static
+                pred_detail_used = None
+                detail_mode = "inter_static"
+
+        # Modes (1, 1) & (0, 1): Flow-warped YCbCr detail predictor & fused base+warp predictor
+        if not need_large_cover and ycbcr_ref_hat is not None and flow_half is not None and ycbcr_ref_hat.shape == (3, pad_h, pad_w):
+            flow_np = flow_half[0].float().cpu().numpy()
+            warp_pred_3 = predict_detail_from_ycbcr_ref_mt(
+                ycbcr_ref_hat, flow_np, pad_h, pad_w, reuse_buffers=False, detail_channels=DETAIL_CHANNELS_V14
+            )
+            res_warp = raw_3 - warp_pred_3
+            q_warp = _quantize_rdoq_luma_detail_np(
+                res_warp, detail_step, q_quant, use_rdoq=use_rdoq, preserve_stc_cover=False
+            )
+            warp_cost = _estimate_detail_wire_cost(q_warp)
+            if warp_cost < best_cost:
+                best_wire = q_warp
+                best_cost = warp_cost
+                best_res_for_stc = res_warp
+                pred_detail_used = warp_pred_3
+                detail_mode = "inter_ycbcr_warp"
+
+            fused_pred_3 = 0.35 * d_base_pred_np + 0.65 * warp_pred_3
+            res_fused = raw_3 - fused_pred_3
+            q_fused = _quantize_rdoq_luma_detail_np(
+                res_fused, detail_step, q_quant, use_rdoq=use_rdoq, preserve_stc_cover=False
+            )
+            fused_cost = _estimate_detail_wire_cost(q_fused)
+            if fused_cost < best_cost:
+                best_wire = q_fused
+                best_cost = fused_cost
+                best_res_for_stc = res_fused
+                pred_detail_used = fused_pred_3
+                detail_mode = "inter_fused_prior_warp"
+
+        # Embed Wet-Paper Viterbi STC (h=7) directly into `best_wire` (works across ALL 4 detail modes!)
         if payload_to_embed is not None and subkeys is not None:
             total_bits_needed = (len(payload_to_embed) + 2) * 8
-            if total_bits_needed * 2 <= qlh1_np.size + qhl1_np.size:
-                qlh1_np, qhl1_np, stc_stats = embed_wet_paper_stc_subbands(
-                    lh1_y_np,
-                    hl1_y_np,
-                    qlh1_np,
-                    qhl1_np,
+            if total_bits_needed * 2 <= best_wire[0:1].size + best_wire[1:2].size:
+                k_steg_f = _derive_frame_steg_key(subkeys["k_steg"], frame_idx)
+                qlh_s, qhl_s, stc_stats = embed_wet_paper_stc_subbands(
+                    best_res_for_stc[0:1],
+                    best_res_for_stc[1:2],
+                    best_wire[0:1],
+                    best_wire[1:2],
                     detail_step,
                     payload_to_embed,
-                    subkeys["k_steg"],
+                    k_steg_f,
                 )
+                best_wire = np.concatenate([qlh_s, qhl_s, best_wire[2:3]], axis=0)
                 flags |= FLAG_HAS_STC
                 stc_payload_len = len(payload_to_embed)
 
-        detail_cat = np.concatenate([qlh1_np, qhl1_np, qhh1_np], axis=0)  # [3, H/2, W/2]
-        q_detail_out = detail_cat.copy()
-        best_wire = detail_cat
-        best_cost = int(np.count_nonzero(detail_cat))
-        detail_mode = "intra"
-
-        if stc_payload_len == 0:
-            if q_detail_ref is not None and q_detail_ref.shape == detail_cat.shape:
-                static_diff = detail_cat - q_detail_ref
-                static_cost = int(np.count_nonzero(static_diff))
-                if static_cost < best_cost:
-                    best_wire = static_diff
-                    best_cost = static_cost
-                    detail_mode = "inter_static"
-
-            if ycbcr_ref_hat is not None and flow_half is not None and ycbcr_ref_hat.shape == (3, pad_h, pad_w):
-                flow_np = flow_half[0].cpu().numpy()
-                pred_3 = predict_detail_from_ycbcr_ref_mt(
-                    ycbcr_ref_hat, flow_np, pad_h, pad_w, reuse_buffers=False, detail_channels=DETAIL_CHANNELS_V14
-                )
-                raw_3 = np.concatenate([lh1_y_np, hl1_y_np, hh1_y_np], axis=0)
-                q_res = _quantize_continuous_luma_detail_np(raw_3 - pred_3, detail_step)
-                warp_cost = int(np.count_nonzero(q_res))
-                if warp_cost < best_cost:
-                    best_wire = q_res
-                    best_cost = warp_cost
-                    detail_mode = "inter_ycbcr_warp"
-                    pred_detail_used = pred_3
-                    q_detail_out = q_res.copy()
-
         if detail_mode == "inter_static":
             flags |= FLAG_DETAIL_INTER
+            assert q_detail_ref is not None
+            q_detail_for_idwt = (best_wire + q_detail_ref).astype(np.int32, copy=True)
         elif detail_mode == "inter_ycbcr_warp":
             flags |= FLAG_DETAIL_INTER | FLAG_DETAIL_FLOW_WARP
+            q_detail_for_idwt = best_wire.astype(np.int32, copy=True)
+        elif detail_mode == "inter_fused_prior_warp":
+            flags |= FLAG_DETAIL_FLOW_WARP
+            q_detail_for_idwt = best_wire.astype(np.int32, copy=True)
+        else:
+            q_detail_for_idwt = best_wire.astype(np.int32, copy=True)
 
         seg_detail = rans_encode_detail_2d_mt(
             best_wire, num_stripes=4, sign_key=sign_key, frame_nonce=frame_nonce
         )
 
-    # 7. Reconstruct exact decoder-identical LL1_hat & YCbCr_hat DPB state via C++ NEON iDWT
-    b_hat = b_pred + codec.decoder(r_hat_scaled * g_dec)
-    b_hat_np = b_hat.float().cpu().numpy()[0]
+    # 8. Reconstruct exact decoder-identical LL1_hat, YCbCr_hat & in-place C++ q_dpb via NEON iDWT
     _, _, ll1_np, ycbcr_rec_np = inv_dwt_2level_v13_mt(
         b_hat_np,
-        q_detail_out if include_detail else None,
+        q_detail_for_idwt if include_detail else None,
         pred_detail_used,
         float(detail_step),
         CHROMA_DETAIL_SCALE,
@@ -374,10 +575,11 @@ def encode_frame_to_nal(
         reuse_buffers=False,
         detail_channels=DETAIL_CHANNELS_V14,
     )
+    if include_detail and q_detail_for_idwt is not None:
+        q_dpb = q_detail_for_idwt
     ll1_hat_t = torch.from_numpy(ll1_np).unsqueeze(0).to(dtype=dtype).to(device=device)
-    q_dpb = q_detail_out
 
-    # 8. Assemble NAL Unit
+    # 9. Assemble NAL Unit
     header = struct.pack(
         NAL_HDR_FMT,
         RV1_MAGIC,
@@ -455,23 +657,20 @@ def decode_nal_to_frame(
     session_master_secret: Optional[bytes] = None,
     pqc_dsa_pk: Optional[bytes] = None,
     gop_anchor_digest: Optional[bytes] = None,
+    ref_frame_digest: Optional[bytes] = None,
     need_ycbcr_ref: bool = False,
     need_ll1_ref: bool = True,
+    need_half_rgb: bool = True,
 ) -> Dict[str, Any]:
     """
-    Decode binary RV1 v1.4 NAL unit with continuous variable-rate gain decoding, 3-wavefront SC-ChARM,
-    async 4:2:0 2D-context detail rANS, and L1-cached ARM NEON 2-level inverse lifting DWT.
+    Decode binary RV1 v1.5 NAL unit with continuous variable-rate gain decoding, 3-wavefront SC-ChARM,
+    CrossBandDetailPredictor, async 4:2:0 2D-context detail rANS, full-GOP ML-DSA-65 + Merkle STC
+    verification, and L1-cached ARM NEON 2-level inverse lifting DWT.
     """
     t_total_0 = time.perf_counter()
     codec.eval()
     param = next(codec.parameters())
     device, dtype = param.device, param.dtype
-
-    def _sync():
-        if device.type == "mps":
-            torch.mps.synchronize()
-        elif device.type == "cuda":
-            torch.cuda.synchronize()
 
     def _commit_gpu():
         if device.type == "mps":
@@ -524,23 +723,29 @@ def decode_nal_to_frame(
         seg_hyper, seg_motion, seg_anchor, seg_non_anchor, gop_anchor_digest,
     )
 
-    # Launch async 2D-context detail rANS (+ STC verification when present) IMMEDIATELY on bg_pool(4)!
     detail_future = None
     has_detail_stream = bool((flags & FLAG_HAS_DETAIL) and len_detail > 0)
+    is_detail_inter = bool(flags & FLAG_DETAIL_INTER)
     is_flow_warped_detail = bool(flags & FLAG_DETAIL_FLOW_WARP)
+    # Modes needing CrossBandDetailPredictor: SFU drop, intra_base_prior (0,0), and inter_fused_prior_warp (0,1)
+    needs_base_detail_prior = (not has_detail_stream) or (not is_detail_inter)
 
     if has_detail_stream:
-        _add_ref = (
+        has_stc_stream = bool((flags & FLAG_HAS_STC) and stc_len > 0)
+        # If no STC is embedded on an inter_static frame, C++ can add q_detail_ref directly inside stripe threads!
+        _fast_add_ref = (
             q_detail_ref
             if (
-                (flags & FLAG_DETAIL_INTER)
+                is_detail_inter
                 and not is_flow_warped_detail
+                and not has_stc_stream
                 and q_detail_ref is not None
                 and q_detail_ref.shape == det_shape
             )
             else None
         )
-        _k_steg = subkeys["k_steg"] if subkeys is not None else None
+        _k_steg = _derive_frame_steg_key(subkeys["k_steg"], frame_idx) if subkeys is not None else None
+        _k_auth = subkeys["k_auth"] if subkeys is not None else None
 
         def _bg_detail_and_stc():
             t0 = time.perf_counter()
@@ -549,18 +754,32 @@ def decode_nal_to_frame(
                 det_shape,
                 sign_key=sign_key,
                 frame_nonce=frame_nonce,
-                add_ref=_add_ref,
+                add_ref=_fast_add_ref,
             )
             t_rd = (time.perf_counter() - t0) * 1000.0
             t_st = 0.0
             sp, pv = None, None
-            if (flags & FLAG_HAS_STC) and stc_len > 0 and _k_steg is not None:
+            if has_stc_stream and _k_steg is not None:
                 ts0 = time.perf_counter()
                 c_band = 1 if det_ch == 3 else 3
                 sp = extract_wet_paper_stc_subbands(dw[0:c_band], dw[c_band : 2 * c_band], _k_steg, stc_len)
-                if pqc_dsa_pk is not None and len(sp) == 3309:
+                if stc_len == MLDSA65_SIG_LEN and pqc_dsa_pk is not None and len(sp) == MLDSA65_SIG_LEN:
                     pv = mldsa65_verify(pqc_dsa_pk, frame_digest, sp)
+                elif stc_len == PFRAME_MERKLE_TAG_LEN and _k_auth is not None and gop_anchor_digest is not None:
+                    expected_tag = compute_pframe_merkle_tag(
+                        _k_auth, gop_anchor_digest, ref_frame_digest, frame_digest
+                    )
+                    pv = hmac.compare_digest(sp, expected_tag)
                 t_st = (time.perf_counter() - ts0) * 1000.0
+
+                if (
+                    is_detail_inter
+                    and not is_flow_warped_detail
+                    and _fast_add_ref is None
+                    and q_detail_ref is not None
+                    and q_detail_ref.shape == det_shape
+                ):
+                    dw = dw + q_detail_ref
             return dw, t_rd, sp, pv, t_st
 
         detail_future = _DETAIL_BG_POOL.submit(_bg_detail_and_stc)
@@ -625,21 +844,33 @@ def decode_nal_to_frame(
     wf2_bytes = seg_anchor[4 + len_wf1 :]
     wf3_bytes = seg_non_anchor
 
-    # Wavefront 1: Queue lightweight motion.decode_stage1 (<0.3 ms) + psi BEFORE sidx_wf1 readback,
-    # and overlap heavy H/2 LL1 warp (decode_stage2) on GPU during CPU WF2 rANS!
+    # Wavefront 1: Read sidx_wf1 to CPU FIRST so MPS FIFO queue doesn't stall behind motion stage-1 + flow!
     phi = codec.hyper.decode(z_hat)
     mu_a1, sidx_wf1_t = codec.context.predict_wf1_idx(phi)
+    sidx_wf1 = sidx_wf1_t[0].cpu().numpy()
+
     mot_h16: Optional[torch.Tensor] = None
     y_ref_dev: Optional[torch.Tensor] = None
+    flow_half: Optional[torch.Tensor] = None
+    mot_alpha: Optional[torch.Tensor] = None
+    mot_ctx: Optional[torch.Tensor] = None
+    need_warp_detail = bool(has_detail_stream and is_flow_warped_detail and ycbcr_ref_hat is not None)
+    is_fused_detail_mode = bool(has_detail_stream and (not is_detail_inter) and is_flow_warped_detail)
+    flow_f32_t: Optional[torch.Tensor] = None
+
+    # Enqueue motion stage-1 + fuse_prior + flow_and_alpha on GPU DURING CPU WF1 rANS!
     if has_motion and v_hat is not None and y_ref_hat is not None:
         y_ref_dev = y_ref_hat if (y_ref_hat.device == device and y_ref_hat.dtype == dtype) else y_ref_hat.to(device=device, dtype=dtype)
         mot_h16, temp_ent_ctx = codec.motion.decode_stage1(v_hat)
         psi = codec.context.fuse_prior(phi, temp_ent_ctx)
+        flow_half, mot_alpha, mot_ctx = codec.motion.decode_flow_and_alpha(mot_h16, y_ref_dev.shape[-2:])
+        if need_warp_detail and flow_half is not None:
+            flow_f32_t = flow_half[0].float()
         b_pred = None
     else:
         psi = codec.context.fuse_prior(phi, None)
         b_pred = codec.motion.neutral_base_prior(b_shape, device, dtype)
-    sidx_wf1 = sidx_wf1_t[0].cpu().numpy()
+    _commit_gpu()
 
     rans_decode_checkerboard_idx_mt(
         wf1_bytes, sidx_wf1, 0, r_bar_buf[:hc], sign_key=sign_key, frame_nonce=frame_nonce
@@ -647,20 +878,25 @@ def decode_nal_to_frame(
     ra1_t = torch.from_numpy(r_bar_buf[:hc]).unsqueeze(0).to(device=device, dtype=dtype)
     ra_even_masked = (ra1_t + mu_a1) * even_mask
 
-    # Wavefront 2: Compute sidx_wf2 + lightweight flow_half (no H/2 grid_sample yet!)
+    # Wavefront 2: Read sidx_wf2 FIRST (flow_f32_t is already finished from WF1 overlap!), then overlap warp_and_dwt_base with WF2 rANS!
     mu_a2, mu_b1, sidx_wf2_t = codec.context.predict_wf2_idx(ra_even_masked, psi)
-    flow_half: Optional[torch.Tensor] = None
-    mot_alpha: Optional[torch.Tensor] = None
-    if mot_h16 is not None and y_ref_dev is not None:
-        flow_half, mot_alpha = codec.motion.decode_flow_and_alpha(mot_h16, y_ref_dev.shape[-2:])
     sidx_wf2 = sidx_wf2_t[0].cpu().numpy()
 
     warp_pred_future = None
-    if has_detail_stream and is_flow_warped_detail and ycbcr_ref_hat is not None and flow_half is not None:
-        flow_np = flow_half[0].cpu().numpy()
-        warp_pred_future = _DETAIL_BG_POOL.submit(
-            predict_detail_from_ycbcr_ref_mt, ycbcr_ref_hat, flow_np, pad_h, pad_w, True, det_ch
-        )
+    if need_warp_detail and flow_f32_t is not None:
+        flow_np = flow_f32_t.cpu().numpy()
+
+        def _bg_warp_detail():
+            wp = predict_detail_from_ycbcr_ref_mt(ycbcr_ref_hat, flow_np, pad_h, pad_w, True, det_ch)
+            if is_fused_detail_mode:
+                wp *= np.float32(0.65)
+            return wp
+
+        warp_pred_future = _DETAIL_BG_POOL.submit(_bg_warp_detail)
+
+    if y_ref_dev is not None and flow_half is not None and mot_alpha is not None:
+        b_pred, _ = codec.motion.warp_and_dwt_base(y_ref_dev, flow_half, mot_alpha, mot_ctx)
+        _commit_gpu()
 
     rans_decode_checkerboard_idx_mt(
         wf2_bytes, sidx_wf2, 2, r_bar_buf, sign_key=sign_key, frame_nonce=frame_nonce
@@ -669,13 +905,9 @@ def decode_nal_to_frame(
     ra_full_hat = ra_even_masked + (wf2_t[:, :hc] + mu_a2) * odd_mask
     rb_even_masked = (wf2_t[:, hc:] + mu_b1) * even_mask
 
-    # Wavefront 3: Compute sidx_wf3 FIRST, then run heavy H/2 warp_and_dwt_base on GPU during CPU WF3 rANS!
+    # Wavefront 3
     mu_b2, sidx_wf3_t = codec.context.predict_wf3_idx(ra_full_hat, rb_even_masked, psi)
     sidx_wf3 = sidx_wf3_t[0].cpu().numpy()
-
-    if y_ref_dev is not None and flow_half is not None and mot_alpha is not None:
-        b_pred, _ = codec.motion.warp_and_dwt_base(y_ref_dev, flow_half, mot_alpha)
-        _commit_gpu()
 
     rans_decode_checkerboard_idx_mt(
         wf3_bytes, sidx_wf3, 1, r_bar_buf[hc:], sign_key=sign_key, frame_nonce=frame_nonce ^ WF3_NONCE_TAG
@@ -686,26 +918,61 @@ def decode_nal_to_frame(
     _commit_gpu()
     t_rans_base_ms = (time.perf_counter() - t_rans_base_0) * 1000.0
 
-    # 2. Lightweight Synthesis (GPU, 71.8k params) — single GPU->CPU readback at b_hat!
+    # 2. Lightweight Synthesis (71.8k params) + Conditional CrossBandDetailPredictor (1.4k params)
+    # Fuse b_hat + d_base_t into a single contiguous GPU FP16->FP32 cast & CPU transfer (1 Metal sync, 0 extra copies!)
     t_synth_0 = time.perf_counter()
     b_hat = b_pred + codec.decoder(r_hat_unscaled)
-    b_hat_np = b_hat.float().cpu().numpy()[0]
+    d_base_pred_np: Optional[np.ndarray] = None
+    if needs_base_detail_prior:
+        d_base_t = codec.detail_predictor(b_hat)
+        if is_fused_detail_mode:
+            d_base_t = d_base_t * 0.35
+        bd_cat = torch.cat([b_hat, d_base_t.reshape(1, 12, pad_h // 4, pad_w // 4)], dim=1).float().cpu().numpy()[0]
+        b_hat_np = bd_cat[:12]
+        d_base_pred_np = bd_cat[12:].reshape(3, pad_h // 2, pad_w // 2)
+    else:
+        b_hat_np = b_hat.float().cpu().numpy()[0]
     t_synth_ms = (time.perf_counter() - t_synth_0) * 1000.0
 
-    # 3. Collect Overlapped Detail rANS (+ Optional Y-Warped Detail Predictor & STC Verify)
+    # 3. Collect Overlapped Detail rANS (+ Optional Y-Warped / Base-Prior Predictor & STC Verify)
     t_rans_detail_ms = 0.0
     t_stc_ms = 0.0
     stc_payload: Optional[bytes] = None
     provenance_verified: Optional[bool] = None
     q_detail_hat: Optional[np.ndarray] = None
-    pred_detail: Optional[np.ndarray] = None
+    pred_detail: Optional[np.ndarray] = d_base_pred_np if not has_detail_stream else None
 
     if detail_future is not None:
         q_detail_hat, t_rans_detail_ms, stc_payload, provenance_verified, t_stc_ms = detail_future.result()
+
+    warp_pred_np: Optional[np.ndarray] = None
     if warp_pred_future is not None:
         tw0 = time.perf_counter()
-        pred_detail = warp_pred_future.result()
+        warp_pred_np = warp_pred_future.result()
         t_rans_detail_ms += (time.perf_counter() - tw0) * 1000.0
+
+    if has_detail_stream:
+        if is_detail_inter and is_flow_warped_detail:
+            pred_detail = warp_pred_np
+        elif is_fused_detail_mode:
+            if d_base_pred_np is not None and warp_pred_np is not None:
+                np.add(d_base_pred_np, warp_pred_np, out=d_base_pred_np)
+                pred_detail = d_base_pred_np
+            else:
+                pred_detail = warp_pred_np if warp_pred_np is not None else d_base_pred_np
+        elif not is_detail_inter:
+            pred_detail = d_base_pred_np
+        else:
+            pred_detail = None
+
+    # Note: When `need_ycbcr_ref=True`, C++ `inv_dwt_2level_v13_mt` updates `q_detail_hat` in place across
+    # 8 threads with `trunc(pred_detail / step +- 0.5)` at 0.0 ms extra cost!
+    if need_ll1_ref and (not need_ycbcr_ref) and has_detail_stream and q_detail_hat is not None and pred_detail is not None:
+        scales = np.array([detail_step, detail_step, detail_step * 1.35], dtype=np.float32)[:, None, None]
+        v = pred_detail / scales
+        q_detail_dpb = q_detail_hat + np.where(v >= 0.0, v + 0.5, v - 0.5).astype(np.int32)
+    else:
+        q_detail_dpb = q_detail_hat
 
     # 4. L1-Cached 3-Row Sliding-Window ARM NEON 2-Level Inverse DWT + BT.709 RGB
     t_idwt_0 = time.perf_counter()
@@ -720,14 +987,14 @@ def decode_nal_to_frame(
         pad_w,
         orig_h,
         orig_w,
-        need_half_rgb=True,
+        need_half_rgb=need_half_rgb,
         need_ll1=need_ll1_ref,
         need_ycbcr_padded=need_ycbcr_ref,
         ll1_f16=use_ll1_f16,
         detail_channels=det_ch,
     )
     rgb_hat = torch.from_numpy(rgb_np).unsqueeze(0)
-    half_rgb = torch.from_numpy(half_np).unsqueeze(0)
+    half_rgb = torch.from_numpy(half_np).unsqueeze(0).float() if half_np is not None else None
     ll1_hat_t = None
     if need_ll1_ref and ll1_np is not None:
         if use_ll1_f16:
@@ -740,10 +1007,10 @@ def decode_nal_to_frame(
 
     return {
         "rgb_hat": rgb_hat.float(),
-        "half_res_rgb": half_rgb.float(),
+        "half_res_rgb": half_rgb,
         "y_hat": ll1_hat_t,
         "ll1_hat": ll1_hat_t,
-        "q_detail_hat": q_detail_hat,
+        "q_detail_hat": q_detail_dpb,
         "ycbcr_hat": ycbcr_rec_np,
         "q_level": q_level,
         "frame_type": frame_type,
@@ -754,6 +1021,7 @@ def decode_nal_to_frame(
         "has_detail": bool(flags & FLAG_HAS_DETAIL),
         "gop_id": gop_id,
         "frame_idx": frame_idx,
+        "ref_idx": ref_idx,
         "timings_ms": {
             "pqc_kem_kdf_ms": round(t_pqc_ms, 3),
             "rans_and_context_base_ms": round(t_rans_base_ms, 3),
@@ -763,4 +1031,405 @@ def decode_nal_to_frame(
             "inverse_dwt_and_color_ms": round(t_idwt_ms, 3),
             "total_end_to_end_ms": round(t_total_ms, 3),
         },
+    }
+
+
+# =====================================================================
+# SEEKABLE MULTI-FRAME RV1V STREAM CONTAINER & ZERO-TRANSCODE SFU MUXER
+# =====================================================================
+def pack_rv1_container(
+    nals: Sequence[bytes],
+    width: int,
+    height: int,
+    fps_num: int = 30,
+    fps_den: int = 1,
+    gop_size: int = 32,
+    default_q: float = 2.0,
+    pqc_dsa_pk: Optional[bytes] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> bytes:
+    """
+    Mux a causal sequence of binary `RV1\\x00` NAL units into a seekable `RV1V` v1.5 stream container
+    with an O(1) Frame Index Table and optional embedded FIPS-204 ML-DSA-65 verification public key.
+    """
+    gop_size = validate_gop_size(gop_size)
+    dsa_bytes = pqc_dsa_pk if pqc_dsa_pk is not None else b""
+    meta_bytes = json.dumps(metadata, separators=(",", ":")).encode("utf-8") if metadata else b""
+
+    cflags = 0
+    if dsa_bytes:
+        cflags |= CONTAINER_FLAG_HAS_DSA_PUBKEY
+    for nal in nals:
+        _, f_flags, ft_q, _, _, _, _, _, stc_len, _ = struct.unpack_from(NAL_HDR_FMT, nal, 0)
+        if f_flags & FLAG_PQC_HDR:
+            cflags |= CONTAINER_FLAG_PQC_ENCRYPTED
+        if (f_flags & FLAG_HAS_STC) and stc_len == PFRAME_MERKLE_TAG_LEN:
+            cflags |= CONTAINER_FLAG_MERKLE_STC
+
+    _, q_quant = pack_frame_type_and_q(0, default_q)
+    q_u6 = int(round(q_quant * 21.0))
+
+    hdr = struct.pack(
+        CONTAINER_HDR_FMT,
+        RV1_CONTAINER_MAGIC,
+        RV1_CONTAINER_VERSION,
+        cflags,
+        int(gop_size),
+        int(width),
+        int(height),
+        int(fps_num),
+        int(fps_den),
+        len(nals),
+        q_u6,
+        b"\x00\x00\x00",
+        len(dsa_bytes),
+        len(meta_bytes),
+    )
+
+    payload_base = CONTAINER_HDR_SIZE + len(dsa_bytes) + len(meta_bytes) + len(nals) * CONTAINER_IDX_SIZE
+    idx_chunks: List[bytes] = []
+    cur_off = payload_base
+    for nal in nals:
+        magic, f_flags, ft_q, gid, fidx, ridx, _, _, _, _ = struct.unpack_from(NAL_HDR_FMT, nal, 0)
+        if magic != RV1_MAGIC:
+            raise ValueError("All container frames must be valid RV1 NAL units")
+        ft, fq = unpack_frame_type_and_q(ft_q)
+        idx_chunks.append(
+            struct.pack(
+                CONTAINER_IDX_FMT,
+                cur_off,
+                len(nal),
+                gid,
+                fidx,
+                ridx & 0xFF,
+                ((f_flags & 0x3F) << 2) | (ft & 0x03),
+                int(round(fq * 1000.0)),
+            )
+        )
+        cur_off += len(nal)
+
+    return hdr + dsa_bytes + meta_bytes + b"".join(idx_chunks) + b"".join(nals)
+
+
+def unpack_rv1_container(stream_bytes: bytes) -> Dict[str, Any]:
+    """
+    Parse either a seekable `RV1V` multi-frame stream container OR a standalone `RV1\\x00` single-frame NAL.
+    """
+    if len(stream_bytes) >= 4 and stream_bytes[:4] == RV1_MAGIC:
+        magic, f_flags, ft_q, gid, fidx, ridx, w, h, stc_len, d_step = struct.unpack_from(NAL_HDR_FMT, stream_bytes, 0)
+        ft, fq = unpack_frame_type_and_q(ft_q)
+        return {
+            "is_container": False,
+            "version": 1,
+            "container_flags": 0,
+            "gop_size": 32,
+            "width": w,
+            "height": h,
+            "fps_num": 30,
+            "fps_den": 1,
+            "fps": 30.0,
+            "num_frames": 1,
+            "default_q": fq,
+            "pqc_dsa_pk": None,
+            "metadata": {},
+            "frames": [
+                {
+                    "index": 0,
+                    "offset": 0,
+                    "length": len(stream_bytes),
+                    "gop_id": gid,
+                    "frame_idx": fidx,
+                    "ref_idx": ridx,
+                    "frame_type": ft,
+                    "flags": f_flags,
+                    "q_level": fq,
+                    "stc_payload_len": stc_len,
+                    "detail_step": d_step,
+                    "nal_bytes": stream_bytes,
+                }
+            ],
+        }
+
+    if len(stream_bytes) < CONTAINER_HDR_SIZE or stream_bytes[:4] != RV1_CONTAINER_MAGIC:
+        raise ValueError("Invalid RV1 container or NAL magic")
+
+    (
+        _magic,
+        ver,
+        cflags,
+        gop_size,
+        width,
+        height,
+        fps_num,
+        fps_den,
+        num_frames,
+        q_u6,
+        _res,
+        dsa_len,
+        meta_len,
+    ) = struct.unpack_from(CONTAINER_HDR_FMT, stream_bytes, 0)
+
+    pos = CONTAINER_HDR_SIZE
+    dsa_pk = stream_bytes[pos : pos + dsa_len] if dsa_len > 0 else None
+    pos += dsa_len
+    meta = json.loads(stream_bytes[pos : pos + meta_len].decode("utf-8")) if meta_len > 0 else {}
+    pos += meta_len
+
+    frames: List[Dict[str, Any]] = []
+    for i in range(num_frames):
+        off, length, gid, fidx, ridx, flg_ft, q_milli = struct.unpack_from(CONTAINER_IDX_FMT, stream_bytes, pos)
+        pos += CONTAINER_IDX_SIZE
+        nal = stream_bytes[off : off + length]
+        _, f_flags, ft_q, _, _, ref_u16, _, _, stc_len, d_step = struct.unpack_from(NAL_HDR_FMT, nal, 0)
+        ft, fq = unpack_frame_type_and_q(ft_q)
+        frames.append(
+            {
+                "index": i,
+                "offset": off,
+                "length": length,
+                "gop_id": gid,
+                "frame_idx": fidx,
+                "ref_idx": ref_u16,
+                "frame_type": ft,
+                "flags": f_flags,
+                "q_level": fq,
+                "q_milli": q_milli,
+                "stc_payload_len": stc_len,
+                "detail_step": d_step,
+                "nal_bytes": nal,
+            }
+        )
+
+    return {
+        "is_container": True,
+        "version": ver,
+        "container_flags": cflags,
+        "gop_size": gop_size,
+        "width": width,
+        "height": height,
+        "fps_num": fps_num,
+        "fps_den": max(1, fps_den),
+        "fps": float(fps_num) / float(max(1, fps_den)),
+        "num_frames": num_frames,
+        "default_q": float(q_u6) / 21.0,
+        "pqc_dsa_pk": dsa_pk,
+        "metadata": meta,
+        "frames": frames,
+    }
+
+
+def strip_container_detail_sfu(stream_bytes: bytes, leaf_only: bool = False) -> bytes:
+    """
+    Zero-transcode SFU bandwidth adaptation across an entire `RV1V` stream container (or single NAL).
+    Drops Segment 3 from all frames (or only non-reference hop-4 leaf P-frames when `leaf_only=True`)
+    with zero decryption, zero neural inference, and automatic Frame Index Table offset rewriting.
+    """
+    if len(stream_bytes) >= 4 and stream_bytes[:4] == RV1_MAGIC:
+        return strip_detail_layer_sfu(stream_bytes)
+
+    parsed = unpack_rv1_container(stream_bytes)
+    gop_sz = parsed["gop_size"]
+    out_nals: List[bytes] = []
+    for f in parsed["frames"]:
+        if leaf_only and is_gop_reference_frame(f["frame_idx"], gop_size=gop_sz):
+            out_nals.append(f["nal_bytes"])
+        else:
+            out_nals.append(strip_detail_layer_sfu(f["nal_bytes"]))
+
+    return pack_rv1_container(
+        out_nals,
+        width=parsed["width"],
+        height=parsed["height"],
+        fps_num=parsed["fps_num"],
+        fps_den=parsed["fps_den"],
+        gop_size=gop_sz,
+        default_q=parsed["default_q"],
+        pqc_dsa_pk=parsed["pqc_dsa_pk"],
+        metadata=parsed["metadata"],
+    )
+
+
+@torch.no_grad()
+def encode_video_to_rv1_container(
+    codec: ResoaV1Codec,
+    frames_tchw: np.ndarray,
+    q_base: float = 2.0,
+    detail_step_base: float = 0.078,
+    gop_size: int = 32,
+    fps_num: int = 30,
+    fps_den: int = 1,
+    pqc_kem_pk: Optional[bytes] = None,
+    pqc_dsa_sk: Optional[bytes] = None,
+    pqc_dsa_pk: Optional[bytes] = None,
+    enable_pframe_stc: bool = True,
+    use_rdoq: bool = True,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Tuple[bytes, List[Dict[str, Any]]]:
+    """Encode a `[T, 3, H, W]` float32 `[0, 1]` clip into a seekable `RV1V` container with per-frame Merkle STC."""
+    gop_size = validate_gop_size(gop_size)
+    T, _, H, W = frames_tchw.shape
+    nals: List[bytes] = []
+    telemetries: List[Dict[str, Any]] = []
+
+    y_refs: Dict[int, torch.Tensor] = {}
+    qd_refs: Dict[int, Optional[np.ndarray]] = {}
+    yc_refs: Dict[int, Optional[np.ndarray]] = {}
+    dig_refs: Dict[int, bytes] = {}
+    session_secret: Optional[bytes] = None
+    anchor_dig: Optional[bytes] = None
+    cur_gop_id = 0
+
+    for g_idx in range(T):
+        local_idx = g_idx % gop_size
+        if local_idx == 0:
+            cur_gop_id += 1
+            y_refs.clear()
+            qd_refs.clear()
+            yc_refs.clear()
+            dig_refs.clear()
+            session_secret = None
+            anchor_dig = None
+
+        ref_idx = get_gop_reference(local_idx, gop_size=gop_size)
+        is_ref = is_gop_reference_frame(local_idx, gop_size=gop_size)
+        q_eff, d_eff = get_gop_frame_qp(q_base, detail_step_base, local_idx, gop_size=gop_size)
+        ft = torch.from_numpy(frames_tchw[g_idx]).unsqueeze(0)
+
+        nal, y_hat_e, tel = encode_frame_to_nal(
+            codec,
+            ft,
+            gop_id=cur_gop_id,
+            frame_idx=local_idx,
+            ref_idx=0 if ref_idx is None else ref_idx,
+            y_ref_hat=None if ref_idx is None else y_refs[ref_idx],
+            q_detail_ref=None if ref_idx is None else qd_refs[ref_idx],
+            ycbcr_ref_hat=None if ref_idx is None else yc_refs[ref_idx],
+            detail_step=d_eff,
+            include_detail=True,
+            pqc_kem_pk=pqc_kem_pk if local_idx == 0 else None,
+            session_master_secret=None if local_idx == 0 else session_secret,
+            pqc_dsa_sk=pqc_dsa_sk if local_idx == 0 else None,
+            gop_anchor_digest=None if local_idx == 0 else anchor_dig,
+            ref_frame_digest=None if ref_idx is None else dig_refs.get(ref_idx),
+            enable_pframe_stc=enable_pframe_stc,
+            q_level=q_eff,
+            use_rdoq=use_rdoq,
+        )
+        if local_idx == 0:
+            session_secret = tel["master_secret"]
+            anchor_dig = tel["provenance_digest"]
+        if is_ref:
+            y_refs[local_idx] = y_hat_e
+            qd_refs[local_idx] = tel["q_detail_hat"]
+            yc_refs[local_idx] = tel["ycbcr_hat"]
+            dig_refs[local_idx] = tel["provenance_digest"]
+
+        nals.append(nal)
+        telemetries.append(tel)
+
+    stream = pack_rv1_container(
+        nals,
+        width=W,
+        height=H,
+        fps_num=fps_num,
+        fps_den=fps_den,
+        gop_size=gop_size,
+        default_q=q_base,
+        pqc_dsa_pk=pqc_dsa_pk,
+        metadata=metadata,
+    )
+    return stream, telemetries
+
+
+@torch.no_grad()
+def decode_rv1_container(
+    codec: ResoaV1Codec,
+    stream_bytes: bytes,
+    pqc_kem_sk: Optional[bytes] = None,
+    pqc_dsa_pk: Optional[bytes] = None,
+    session_master_secret_override: Optional[bytes] = None,
+) -> Dict[str, Any]:
+    """Decode an `RV1V` stream container (or single NAL) and verify its GOP ML-DSA-65 + Merkle STC chain."""
+    info = unpack_rv1_container(stream_bytes)
+    dsa_pk = pqc_dsa_pk if pqc_dsa_pk is not None else info["pqc_dsa_pk"]
+    gop_sz = info["gop_size"]
+
+    y_refs: Dict[int, torch.Tensor] = {}
+    qd_refs: Dict[int, Optional[np.ndarray]] = {}
+    yc_refs: Dict[int, Optional[np.ndarray]] = {}
+    dig_refs: Dict[int, bytes] = {}
+    dec_secret: Optional[bytes] = None
+    anchor_dig: Optional[bytes] = None
+    last_gop_id: Optional[int] = None
+
+    decoded_frames: List[np.ndarray] = []
+    frame_reports: List[Dict[str, Any]] = []
+
+    for entry in info["frames"]:
+        nal = entry["nal_bytes"]
+        gid = entry["gop_id"]
+        fidx = entry["frame_idx"]
+        ridx = entry["ref_idx"]
+        is_intra = (entry["frame_type"] == FRAME_INTRA) or (fidx == 0)
+
+        if is_intra or gid != last_gop_id:
+            y_refs.clear()
+            qd_refs.clear()
+            yc_refs.clear()
+            dig_refs.clear()
+            dec_secret = session_master_secret_override
+            anchor_dig = None
+            last_gop_id = gid
+
+        is_ref = is_gop_reference_frame(fidx, gop_size=gop_sz)
+        use_kem_sk = None if session_master_secret_override is not None else (pqc_kem_sk if is_intra else None)
+
+        dec = decode_nal_to_frame(
+            codec,
+            nal,
+            y_ref_hat=None if is_intra else y_refs.get(ridx),
+            q_detail_ref=None if is_intra else qd_refs.get(ridx),
+            ycbcr_ref_hat=None if is_intra else yc_refs.get(ridx),
+            pqc_kem_sk=use_kem_sk,
+            session_master_secret=session_master_secret_override if session_master_secret_override is not None else (None if is_intra else dec_secret),
+            pqc_dsa_pk=dsa_pk if is_intra else None,
+            gop_anchor_digest=None if is_intra else anchor_dig,
+            ref_frame_digest=None if is_intra else dig_refs.get(ridx),
+            need_ycbcr_ref=is_ref,
+            need_ll1_ref=is_ref,
+            need_half_rgb=False,
+        )
+        if is_intra:
+            if session_master_secret_override is None:
+                dec_secret = dec["master_secret"]
+            anchor_dig = dec["provenance_digest"]
+        if is_ref:
+            if dec["y_hat"] is not None:
+                y_refs[fidx] = dec["y_hat"]
+            qd_refs[fidx] = dec["q_detail_hat"]
+            yc_refs[fidx] = dec["ycbcr_hat"]
+            dig_refs[fidx] = dec["provenance_digest"]
+
+        decoded_frames.append(dec["rgb_hat"][0].cpu().numpy())
+        frame_reports.append(
+            {
+                "index": entry["index"],
+                "gop_id": gid,
+                "frame_idx": fidx,
+                "ref_idx": ridx,
+                "frame_type": dec["frame_type"],
+                "q_level": round(dec["q_level"], 3),
+                "bytes": entry["length"],
+                "has_detail": dec["has_detail"],
+                "stc_bytes": len(dec["stc_payload"]) if dec["stc_payload"] is not None else 0,
+                "provenance_verified": dec["provenance_verified"],
+                "timings_ms": dec["timings_ms"],
+            }
+        )
+
+    frames_arr = np.stack(decoded_frames, axis=0) if decoded_frames else np.zeros((0, 3, info["height"], info["width"]), dtype=np.float32)
+    return {
+        "container": info,
+        "frames_tchw": frames_arr,
+        "reports": frame_reports,
     }

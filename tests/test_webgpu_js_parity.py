@@ -14,7 +14,14 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT_DIR, "python"))
 
 from export_webgpu import export_full_client_to_webgpu
-from rv1_bitstream import decode_nal_to_frame, encode_frame_to_nal, strip_detail_layer_sfu
+from rv1_bitstream import (
+    decode_nal_to_frame,
+    decode_rv1_container,
+    encode_frame_to_nal,
+    encode_video_to_rv1_container,
+    strip_container_detail_sfu,
+    strip_detail_layer_sfu,
+)
 from rv1_core import ResoaV1Codec
 from rv1_native import mldsa65_keygen, mlkem768_keygen
 
@@ -167,9 +174,276 @@ console.log(JSON.stringify({{
             py_rgb = dec_py["rgb_hat"][0].permute(1, 2, 0).numpy()
             max_px_diff = float(np.max(np.abs(js_rgba - py_rgb)))
             mean_px_diff = float(np.mean(np.abs(js_rgba - py_rgb)))
-            print(f"[INFO] JS vs Python/C++ v1.4 max RGB diff={max_px_diff:.5f}, mean diff={mean_px_diff:.6f}")
+            print(f"[INFO] JS vs Python/C++ v1.5 single-frame max RGB diff={max_px_diff:.5f}, mean diff={mean_px_diff:.6f}")
             self.assertLess(max_px_diff, 0.008)
             self.assertLess(mean_px_diff, 0.0025)
+
+    def test_js_multiframe_rv1v_container_pframe_motion_and_merkle_stc_parity(self):
+        """Verify multi-frame RV1V container, hierarchical P-frame motion + warp_refine, CrossBandDetailPredictor, and per-P-frame Merkle STC in JS."""
+        torch.manual_seed(91)
+        codec = ResoaV1Codec()
+        with torch.no_grad():
+            for m in codec.encoder.modules():
+                if isinstance(m, torch.nn.Conv2d):
+                    m.weight.mul_(1.8)
+            for m in codec.detail_predictor.modules():
+                if isinstance(m, torch.nn.Conv2d):
+                    m.weight.mul_(3.0)
+        codec = codec.half().float().eval()
+
+        kem_pk, kem_sk = mlkem768_keygen()
+        dsa_pk, dsa_sk = mldsa65_keygen()
+
+        rng = np.random.default_rng(91)
+        base = rng.uniform(0.15, 0.85, size=(3, 512, 512)).astype(np.float32)
+        frames = np.stack(
+            [np.clip(base + 0.02 * (t + 1) * rng.standard_normal(base.shape).astype(np.float32), 0.0, 1.0) for t in range(4)],
+            axis=0,
+        )
+
+        container_bytes, tels = encode_video_to_rv1_container(
+            codec,
+            frames,
+            q_base=2.2,
+            detail_step_base=0.05,
+            gop_size=32,
+            fps_num=24,
+            fps_den=1,
+            pqc_kem_pk=kem_pk,
+            pqc_dsa_sk=dsa_sk,
+            pqc_dsa_pk=dsa_pk,
+            enable_pframe_stc=True,
+            use_rdoq=True,
+        )
+        py_dec = decode_rv1_container(codec, container_bytes, pqc_kem_sk=kem_sk)
+        for rep in py_dec["reports"]:
+            self.assertTrue(rep["provenance_verified"])
+        py_sfu_container = strip_container_detail_sfu(container_bytes, leaf_only=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_p = os.path.join(tmp, "client_f16.bin")
+            json_p = os.path.join(tmp, "client_f16.json")
+            rv1v_p = os.path.join(tmp, "clip.rv1")
+            out_rgba_p = os.path.join(tmp, "js_clip_rgba.bin")
+            out_sfu_p = os.path.join(tmp, "js_clip_sfu.rv1")
+
+            export_full_client_to_webgpu(codec, bin_p, json_p, dtype="float16")
+            with open(rv1v_p, "wb") as f:
+                f.write(container_bytes)
+
+            js_bitstream_url = "file://" + os.path.join(ROOT_DIR, "runtime", "webgpu", "rv1_bitstream_web.js")
+            js_player_url = "file://" + os.path.join(ROOT_DIR, "runtime", "webgpu", "rv1_player.js")
+            i0_sig_hex = decode_nal_to_frame(codec, py_dec["container"]["frames"][0]["nal_bytes"], pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)["stc_payload"].hex()
+
+            node_script = f"""
+import fs from "node:fs";
+import {{
+  hexToBytes,
+  loadClientWeights,
+  stripContainerDetailSfu,
+  unpackRv1Container,
+  packRv1ContainerFromParsed,
+}} from {json.dumps(js_bitstream_url)};
+import {{ Rv1WebGpuDecoder }} from {json.dumps(js_player_url)};
+
+const binBuf = fs.readFileSync({json.dumps(bin_p)});
+const ab = binBuf.buffer.slice(binBuf.byteOffset, binBuf.byteOffset + binBuf.byteLength);
+const manifest = JSON.parse(fs.readFileSync({json.dumps(json_p)}, "utf8"));
+const weights = loadClientWeights(ab, manifest);
+const dec = new Rv1WebGpuDecoder(null, "Node CPU Test", null, weights, null);
+
+const clipBytes = new Uint8Array(fs.readFileSync({json.dumps(rv1v_p)}));
+const masterSecret = hexToBytes({json.dumps(tels[0]["master_secret"].hex())});
+const expDig0 = hexToBytes({json.dumps(tels[0]["provenance_digest"].hex())});
+const expSig0 = hexToBytes({json.dumps(i0_sig_hex)});
+
+const res = await dec.decodeContainer(clipBytes, {{
+  masterSecretBytes: masterSecret,
+  expectedStcSignatureBytes: expSig0,
+  expectedProvenanceDigestBytes: expDig0,
+}});
+
+const chunks = res.frames.map((f) => Buffer.from(f.result.rgba.buffer));
+fs.writeFileSync({json.dumps(out_rgba_p)}, Buffer.concat(chunks));
+
+const sfuClip = stripContainerDetailSfu(clipBytes, false);
+fs.writeFileSync({json.dumps(out_sfu_p)}, Buffer.from(sfuClip));
+const resSfu = await dec.decodeContainer(sfuClip, {{ masterSecretBytes: masterSecret }});
+
+// Mid-GOP P-frame tamper test (flip 1 byte in P-frame 2 base non-anchor stream)
+const parsed = unpackRv1Container(clipBytes);
+const nals = parsed.frames.map((f) => f.nalBytes.slice());
+const p2 = nals[2];
+const dv2 = new DataView(p2.buffer, p2.byteOffset, p2.byteLength);
+const lh = dv2.getUint32(22, true), lm = dv2.getUint32(26, true), la = dv2.getUint32(30, true), lna = dv2.getUint32(34, true);
+p2[42 + lh + lm + la + (lna >> 1)] ^= 0x01;
+const tamperedClip = packRv1ContainerFromParsed(parsed, nals);
+const resBad = await dec.decodeContainer(tamperedClip, {{
+  masterSecretBytes: masterSecret,
+  expectedStcSignatureBytes: expSig0,
+  expectedProvenanceDigestBytes: expDig0,
+}});
+
+console.log(JSON.stringify({{
+  numFrames: res.frames.length,
+  verifiedList: res.frames.map((f) => f.provenanceVerified),
+  sfuFrames: resSfu.frames.length,
+  tamperFrame0Ok: resBad.frames[0].provenanceVerified === true,
+  tamperFrame2Caught: resBad.frames[2].provenanceVerified === false,
+}}));
+"""
+            out = subprocess.check_output(["node", "--input-type=module", "-e", node_script], text=True)
+            info = json.loads(out.strip().splitlines()[-1])
+            self.assertEqual(info["numFrames"], 4)
+            self.assertEqual(info["verifiedList"], [True, True, True, True])
+            self.assertEqual(info["sfuFrames"], 4)
+            self.assertTrue(info["tamperFrame0Ok"])
+            self.assertTrue(info["tamperFrame2Caught"])
+
+            with open(out_sfu_p, "rb") as f:
+                self.assertEqual(f.read(), py_sfu_container)
+
+            js_frames = (
+                np.fromfile(out_rgba_p, dtype=np.uint8)
+                .reshape(4, 512, 512, 4)[..., :3]
+                .transpose(0, 3, 1, 2)
+                .astype(np.float32)
+                / 255.0
+            )
+            mse_diff = float(np.mean((js_frames - py_dec["frames_tchw"]) ** 2))
+            parity_psnr = 99.0 if mse_diff <= 1e-12 else 10.0 * np.log10(1.0 / mse_diff)
+            mean_diff = float(np.mean(np.abs(js_frames - py_dec["frames_tchw"])))
+            print(
+                f"[INFO] JS vs Python/C++ v1.5 4-frame GOP parity PSNR={parity_psnr:.2f} dB, mean L1 diff={mean_diff:.6f}"
+            )
+            self.assertGreater(parity_psnr, 45.0)
+            self.assertLess(mean_diff, 0.0035)
+
+    def test_js_multi_gop_container_per_gop_kem_secrets_and_gop64_graph(self):
+        """Regression test for PR #5 review: per-GOP ML-KEM secret resolution & generalized GOP reference graph in JS."""
+        from rv1_core import get_gop_reference, is_gop_reference_frame
+
+        torch.manual_seed(55)
+        codec = ResoaV1Codec()
+        with torch.no_grad():
+            for m in codec.encoder.modules():
+                if isinstance(m, torch.nn.Conv2d):
+                    m.weight.mul_(1.8)
+            for m in codec.detail_predictor.modules():
+                if isinstance(m, torch.nn.Conv2d):
+                    m.weight.mul_(3.0)
+        codec = codec.half().float().eval()
+        kem_pk, kem_sk = mlkem768_keygen()
+        dsa_pk, dsa_sk = mldsa65_keygen()
+
+        rng = np.random.default_rng(55)
+        frames = rng.uniform(0.2, 0.8, size=(4, 3, 512, 512)).astype(np.float32)
+        # gop_size=2 => 2 distinct GOPs (gop_id=1 on frames 0..1, gop_id=2 on frames 2..3), each with fresh ML-KEM-768 encapsulation!
+        container_bytes, tels = encode_video_to_rv1_container(
+            codec,
+            frames,
+            q_base=2.2,
+            detail_step_base=0.05,
+            gop_size=2,
+            pqc_kem_pk=kem_pk,
+            pqc_dsa_sk=dsa_sk,
+            pqc_dsa_pk=dsa_pk,
+            enable_pframe_stc=True,
+            use_rdoq=True,
+        )
+        self.assertNotEqual(tels[0]["master_secret"], tels[2]["master_secret"])
+        py_dec = decode_rv1_container(codec, container_bytes, pqc_kem_sk=kem_sk)
+        for rep in py_dec["reports"]:
+            self.assertTrue(rep["provenance_verified"])
+
+        sig_gop1 = decode_nal_to_frame(codec, py_dec["container"]["frames"][0]["nal_bytes"], pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)["stc_payload"].hex()
+        sig_gop2 = decode_nal_to_frame(codec, py_dec["container"]["frames"][2]["nal_bytes"], pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)["stc_payload"].hex()
+
+        py_gop64_refs = [get_gop_reference(i, 64) for i in range(64)]
+        py_gop64_isref = [is_gop_reference_frame(i, 64) for i in range(64)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_p = os.path.join(tmp, "client_f16.bin")
+            json_p = os.path.join(tmp, "client_f16.json")
+            rv1v_p = os.path.join(tmp, "multigop.rv1")
+            export_full_client_to_webgpu(codec, bin_p, json_p, dtype="float16")
+            with open(rv1v_p, "wb") as f:
+                f.write(container_bytes)
+
+            js_bitstream_url = "file://" + os.path.join(ROOT_DIR, "runtime", "webgpu", "rv1_bitstream_web.js")
+            js_player_url = "file://" + os.path.join(ROOT_DIR, "runtime", "webgpu", "rv1_player.js")
+
+            node_script = f"""
+import fs from "node:fs";
+import {{
+  getGopReference,
+  hexToBytes,
+  isGopReferenceFrame,
+  loadClientWeights,
+}} from {json.dumps(js_bitstream_url)};
+import {{ Rv1WebGpuDecoder }} from {json.dumps(js_player_url)};
+
+const binBuf = fs.readFileSync({json.dumps(bin_p)});
+const ab = binBuf.buffer.slice(binBuf.byteOffset, binBuf.byteOffset + binBuf.byteLength);
+const manifest = JSON.parse(fs.readFileSync({json.dumps(json_p)}, "utf8"));
+const weights = loadClientWeights(ab, manifest);
+const dec = new Rv1WebGpuDecoder(null, "Node Multi-GOP Test", null, weights, null);
+const clipBytes = new Uint8Array(fs.readFileSync({json.dumps(rv1v_p)}));
+
+const gopSecrets = {{
+  "1": {json.dumps(tels[0]["master_secret"].hex())},
+  "2": {json.dumps(tels[2]["master_secret"].hex())},
+}};
+const gopSigs = {{
+  "1": {json.dumps(sig_gop1)},
+  "2": {json.dumps(sig_gop2)},
+}};
+const gopDigs = {{
+  "1": {json.dumps(tels[0]["provenance_digest"].hex())},
+  "2": {json.dumps(tels[2]["provenance_digest"].hex())},
+}};
+
+// 1. Multi-GOP decode with per-GOP secrets & signatures
+const resOk = await dec.decodeContainer(clipBytes, {{
+  gopMasterSecrets: gopSecrets,
+  gopExpectedSignatures: gopSigs,
+  gopExpectedDigests: gopDigs,
+}});
+
+// 2. Multi-GOP decode via decapsulateKem callback
+const resKem = await dec.decodeContainer(clipBytes, {{
+  decapsulateKem: async (_ctBytes, gopId) => hexToBytes(gopSecrets[String(gopId)]),
+  gopExpectedSignatures: gopSigs,
+  gopExpectedDigests: gopDigs,
+}});
+
+// 3. Single masterSecretBytes must succeed on GOP #1 and explicitly fail GOP #2 (not silently reuse GOP #1 secret!)
+const resStale = await dec.decodeContainer(clipBytes, {{
+  masterSecretBytes: hexToBytes(gopSecrets["1"]),
+  expectedStcSignatureBytes: hexToBytes(gopSigs["1"]),
+  expectedProvenanceDigestBytes: hexToBytes(gopDigs["1"]),
+}});
+
+const jsGop64Refs = Array.from({{ length: 64 }}, (_, i) => getGopReference(i, 64));
+const jsGop64IsRef = Array.from({{ length: 64 }}, (_, i) => isGopReferenceFrame(i, 64));
+
+console.log(JSON.stringify({{
+  okVerified: resOk.frames.map((f) => f.provenanceVerified),
+  kemVerified: resKem.frames.map((f) => f.provenanceVerified),
+  staleVerified: resStale.frames.map((f) => f.provenanceVerified),
+  staleGop2Err: resStale.frames[2].error,
+  jsGop64Refs,
+  jsGop64IsRef,
+}}));
+"""
+            out = subprocess.check_output(["node", "--input-type=module", "-e", node_script], text=True)
+            info = json.loads(out.strip().splitlines()[-1])
+            self.assertEqual(info["okVerified"], [True, True, True, True])
+            self.assertEqual(info["kemVerified"], [True, True, True, True])
+            self.assertEqual(info["staleVerified"], [True, True, False, False])
+            self.assertIn("Missing decryption secret for GOP #2", info["staleGop2Err"])
+            self.assertEqual(info["jsGop64Refs"], py_gop64_refs)
+            self.assertEqual(info["jsGop64IsRef"], py_gop64_isref)
 
 
 if __name__ == "__main__":

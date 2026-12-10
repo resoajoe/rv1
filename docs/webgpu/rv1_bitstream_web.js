@@ -265,6 +265,264 @@ export function deriveGopSubkeys(masterSecretBytes, gopId) {
   };
 }
 
+export function deriveFrameStegKey(kStegBase, frameIdx) {
+  if (frameIdx === 0) return kStegBase;
+  const fLe = new Uint8Array(4);
+  new DataView(fLe.buffer).setUint32(0, frameIdx >>> 0, true);
+  return shake256(concatBytes(kStegBase, ASCII_ENC.encode("|F|"), fLe), 32);
+}
+
+export function computePframeMerkleTag(kAuth, gopAnchorDigest, refFrameDigest, frameDigest) {
+  const anchor = gopAnchorDigest && gopAnchorDigest.length === 32 ? gopAnchorDigest : new Uint8Array(32);
+  const refD = refFrameDigest && refFrameDigest.length === 32 ? refFrameDigest : anchor;
+  return shake256(
+    concatBytes(ASCII_ENC.encode("RV1_MERKLE_DAG_V1_5|"), kAuth, anchor, refD, frameDigest),
+    32
+  );
+}
+
+const _GOP_REFERENCED_CACHE = new Map();
+
+export function validateGopSize(gopSize = 32) {
+  const gs = Number(gopSize) | 0;
+  if (gs < 1 || gs > 256) {
+    throw new Error(`gopSize must be in [1, 256], got ${gopSize}`);
+  }
+  return gs;
+}
+
+export function getGopReference(frameIdx, gopSize = 32) {
+  const gs = validateGopSize(gopSize);
+  const localIdx = frameIdx % gs;
+  if (localIdx === 0) return null;
+  if (localIdx % 16 === 0) return Math.max(0, localIdx - 16);
+  if (localIdx % 8 === 0) return localIdx - 8;
+  if (localIdx % 8 === 4) return localIdx - 4;
+  if (localIdx % 4 === 2) return localIdx - 2;
+  if (localIdx % 32 === 31) return localIdx - 3;
+  return localIdx - 1;
+}
+
+export function getGopReferencedIndices(gopSize = 32) {
+  const gs = validateGopSize(gopSize);
+  let cached = _GOP_REFERENCED_CACHE.get(gs);
+  if (!cached) {
+    cached = new Set();
+    for (let idx = 1; idx < gs; idx++) {
+      const r = getGopReference(idx, gs);
+      if (r !== null) cached.add(r);
+    }
+    _GOP_REFERENCED_CACHE.set(gs, cached);
+  }
+  return cached;
+}
+
+export function isGopReferenceFrame(frameIdx, gopSize = 32) {
+  const gs = validateGopSize(gopSize);
+  return getGopReferencedIndices(gs).has(frameIdx % gs);
+}
+
+export function computeGopHopDepth(frameIdx, gopSize = 32) {
+  const gs = validateGopSize(gopSize);
+  let hops = 0;
+  let cur = frameIdx % gs;
+  while (cur !== 0) {
+    const ref = getGopReference(cur, gs);
+    if (ref === null || ref >= cur) break;
+    cur = ref;
+    hops++;
+  }
+  return hops;
+}
+
+const CONTAINER_HDR_SIZE = 28;
+const CONTAINER_IDX_SIZE = 16;
+
+export function unpackRv1Container(uint8) {
+  if (uint8.length >= 4 && uint8[0] === 0x52 && uint8[1] === 0x56 && uint8[2] === 0x31 && uint8[3] === 0x00) {
+    const p = parseRv1Nal(uint8);
+    return {
+      isContainer: false,
+      version: 1,
+      containerFlags: 0,
+      gopSize: 32,
+      width: p.width,
+      height: p.height,
+      fpsNum: 30,
+      fpsDen: 1,
+      fps: 30.0,
+      numFrames: 1,
+      defaultQ: p.qLevel,
+      pqcDsaPk: null,
+      metadata: {},
+      frames: [
+        {
+          index: 0,
+          offset: 0,
+          length: uint8.length,
+          gopId: p.gopId,
+          frameIdx: p.frameIdx,
+          refIdx: p.refIdx,
+          frameType: p.frameType,
+          flags: p.flags,
+          qLevel: p.qLevel,
+          stcPayloadLen: p.stcPayloadLen,
+          detailStep: p.detailStep,
+          nalBytes: uint8,
+        },
+      ],
+    };
+  }
+
+  if (
+    uint8.length < CONTAINER_HDR_SIZE ||
+    uint8[0] !== 0x52 ||
+    uint8[1] !== 0x56 ||
+    uint8[2] !== 0x31 ||
+    uint8[3] !== 0x56
+  ) {
+    throw new Error("Invalid RV1 container or NAL magic (expected 'RV1V' or 'RV1\\0')");
+  }
+
+  const dv = new DataView(uint8.buffer, uint8.byteOffset, uint8.byteLength);
+  const version = dv.getUint8(4);
+  const containerFlags = dv.getUint8(5);
+  const gopSize = dv.getUint16(6, true);
+  const width = dv.getUint16(8, true);
+  const height = dv.getUint16(10, true);
+  const fpsNum = dv.getUint16(12, true);
+  const fpsDen = Math.max(1, dv.getUint16(14, true));
+  const numFrames = dv.getUint32(16, true);
+  const qU6 = dv.getUint8(20);
+  const dsaLen = dv.getUint16(24, true);
+  const metaLen = dv.getUint16(26, true);
+
+  let pos = CONTAINER_HDR_SIZE;
+  const pqcDsaPk = dsaLen > 0 ? uint8.slice(pos, pos + dsaLen) : null;
+  pos += dsaLen;
+  let metadata = {};
+  if (metaLen > 0) {
+    try {
+      metadata = JSON.parse(new TextDecoder().decode(uint8.subarray(pos, pos + metaLen)));
+    } catch (_e) {
+      metadata = {};
+    }
+  }
+  pos += metaLen;
+
+  const frames = [];
+  for (let i = 0; i < numFrames; i++) {
+    const off = dv.getUint32(pos, true);
+    const len = dv.getUint32(pos + 4, true);
+    const gid = dv.getUint16(pos + 8, true);
+    const fidx = dv.getUint16(pos + 10, true);
+    pos += CONTAINER_IDX_SIZE;
+
+    const nal = uint8.subarray(off, off + len);
+    const ndv = new DataView(nal.buffer, nal.byteOffset, nal.byteLength);
+    const fFlags = ndv.getUint8(4);
+    const ftQ = ndv.getUint8(5);
+    const refU16 = ndv.getUint16(10, true);
+    const stcLen = ndv.getUint16(16, true);
+    const dStep = ndv.getFloat32(18, true);
+    frames.push({
+      index: i,
+      offset: off,
+      length: len,
+      gopId: gid,
+      frameIdx: fidx,
+      refIdx: refU16,
+      frameType: ftQ & 0x03,
+      flags: fFlags,
+      qLevel: ((ftQ >> 2) & 0x3f) / 21.0,
+      stcPayloadLen: stcLen,
+      detailStep: dStep,
+      nalBytes: nal,
+    });
+  }
+
+  return {
+    isContainer: true,
+    version,
+    containerFlags,
+    gopSize,
+    width,
+    height,
+    fpsNum,
+    fpsDen,
+    fps: fpsNum / fpsDen,
+    numFrames,
+    defaultQ: qU6 / 21.0,
+    pqcDsaPk,
+    metadata,
+    frames,
+  };
+}
+
+export function packRv1ContainerFromParsed(info, nalList) {
+  if (!info.isContainer && nalList.length === 1) {
+    return nalList[0];
+  }
+  const dsaBytes = info.pqcDsaPk || new Uint8Array(0);
+  const metaStr = info.metadata && Object.keys(info.metadata).length > 0 ? JSON.stringify(info.metadata) : "";
+  const metaBytes = metaStr ? ASCII_ENC.encode(metaStr) : new Uint8Array(0);
+
+  let cflags = dsaBytes.length > 0 ? 2 : 0;
+  for (const nal of nalList) {
+    const p = parseRv1Nal(nal);
+    if (p.hasPqcHdr) cflags |= 1;
+    if (p.hasStc && p.stcPayloadLen === 32) cflags |= 4;
+  }
+
+  const hdr = new Uint8Array(CONTAINER_HDR_SIZE);
+  hdr[0] = 0x52; hdr[1] = 0x56; hdr[2] = 0x31; hdr[3] = 0x56; // "RV1V"
+  const hdv = new DataView(hdr.buffer);
+  hdv.setUint8(4, 1);
+  hdv.setUint8(5, cflags);
+  hdv.setUint16(6, info.gopSize, true);
+  hdv.setUint16(8, info.width, true);
+  hdv.setUint16(10, info.height, true);
+  hdv.setUint16(12, info.fpsNum, true);
+  hdv.setUint16(14, info.fpsDen, true);
+  hdv.setUint32(16, nalList.length, true);
+  hdv.setUint8(20, Math.min(63, Math.max(0, Math.round(info.defaultQ * 21.0))));
+  hdv.setUint16(24, dsaBytes.length, true);
+  hdv.setUint16(26, metaBytes.length, true);
+
+  const idxTable = new Uint8Array(nalList.length * CONTAINER_IDX_SIZE);
+  const idv = new DataView(idxTable.buffer);
+  let curOff = CONTAINER_HDR_SIZE + dsaBytes.length + metaBytes.length + idxTable.length;
+  for (let i = 0; i < nalList.length; i++) {
+    const nal = nalList[i];
+    const p = parseRv1Nal(nal);
+    const pos = i * CONTAINER_IDX_SIZE;
+    idv.setUint32(pos, curOff, true);
+    idv.setUint32(pos + 4, nal.length, true);
+    idv.setUint16(pos + 8, p.gopId, true);
+    idv.setUint16(pos + 10, p.frameIdx, true);
+    idv.setUint8(pos + 12, p.refIdx & 0xff);
+    idv.setUint8(pos + 13, ((p.flags & 0x3f) << 2) | (p.frameType & 0x03));
+    idv.setUint16(pos + 14, Math.round(p.qLevel * 1000.0), true);
+    curOff += nal.length;
+  }
+
+  return concatBytes(hdr, dsaBytes, metaBytes, idxTable, ...nalList);
+}
+
+export function stripContainerDetailSfu(uint8, leafOnly = false) {
+  const info = unpackRv1Container(uint8);
+  if (!info.isContainer) {
+    return stripDetailLayerSfu(uint8);
+  }
+  const outNals = info.frames.map((f) => {
+    if (leafOnly && isGopReferenceFrame(f.frameIdx, info.gopSize)) {
+      return f.nalBytes.slice();
+    }
+    return stripDetailLayerSfu(f.nalBytes);
+  });
+  return packRv1ContainerFromParsed(info, outNals);
+}
+
 // =====================================================================
 // 3. SPLITMIX64, FISHER-YATES HYPERPRIOR CIPHER & SIGN UNMASKING
 // =====================================================================
@@ -1039,18 +1297,418 @@ function interpLogGainDec(bankTensor, qLevel, channels) {
 }
 
 // =====================================================================
-// 7. FULL CLIENT ENTROPY + 3-WAVEFRONT SC-ChARM + WET-PAPER STC DECODE
+// 7. PHASE-COHERENT MOTION DECODER, FULL CLIENT ENTROPY & MERKLE STC
 // =====================================================================
+function bilinearUpsampleAlignCorners(src, C, inH, inW, outH, outW, scale = 1.0) {
+  const inHw = inH * inW;
+  const outHw = outH * outW;
+  const out = new Float32Array(C * outHw);
+  const rY = outH > 1 ? (inH - 1) / (outH - 1) : 0.0;
+  const rX = outW > 1 ? (inW - 1) / (outW - 1) : 0.0;
+
+  for (let oy = 0; oy < outH; oy++) {
+    const sy = oy * rY;
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(inH - 1, y0 + 1);
+    const wy = sy - y0;
+    const iwy = 1.0 - wy;
+    for (let ox = 0; ox < outW; ox++) {
+      const sx = ox * rX;
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(inW - 1, x0 + 1);
+      const wx = sx - x0;
+      const iwx = 1.0 - wx;
+      const w00 = iwx * iwy;
+      const w01 = wx * iwy;
+      const w10 = iwx * wy;
+      const w11 = wx * wy;
+      const oIdx = oy * outW + ox;
+      const i00 = y0 * inW + x0;
+      const i01 = y0 * inW + x1;
+      const i10 = y1 * inW + x0;
+      const i11 = y1 * inW + x1;
+      for (let c = 0; c < C; c++) {
+        const cIn = c * inHw;
+        out[c * outHw + oIdx] =
+          (src[cIn + i00] * w00 + src[cIn + i01] * w01 + src[cIn + i10] * w10 + src[cIn + i11] * w11) * scale;
+      }
+    }
+  }
+  return out;
+}
+
+function warpLatentBorder(refChw, C, H, W, flow2) {
+  const hw = H * W;
+  const out = new Float32Array(C * hw);
+  const maxX = W - 1;
+  const maxY = H - 1;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const p = y * W + x;
+      const gx = Math.min(maxX, Math.max(0.0, x + flow2[p]));
+      const gy = Math.min(maxY, Math.max(0.0, y + flow2[hw + p]));
+      const x0 = Math.floor(gx);
+      const y0 = Math.floor(gy);
+      const x1 = Math.min(maxX, x0 + 1);
+      const y1 = Math.min(maxY, y0 + 1);
+      const wx = gx - x0;
+      const wy = gy - y0;
+      const iwx = 1.0 - wx;
+      const iwy = 1.0 - wy;
+      const w00 = iwx * iwy;
+      const w01 = wx * iwy;
+      const w10 = iwx * wy;
+      const w11 = wx * wy;
+      const i00 = y0 * W + x0;
+      const i01 = y0 * W + x1;
+      const i10 = y1 * W + x0;
+      const i11 = y1 * W + x1;
+      for (let c = 0; c < C; c++) {
+        const cOff = c * hw;
+        out[cOff + p] =
+          refChw[cOff + i00] * w00 + refChw[cOff + i01] * w01 + refChw[cOff + i10] * w10 + refChw[cOff + i11] * w11;
+      }
+    }
+  }
+  return out;
+}
+
+function forwardDwt53Stride2Replicate(ll1Warped, H2, W2) {
+  // Exact match to F.conv2d(F.pad(ll1_warped, (2,2,2,2), "replicate"), dwt53_weight, stride=2)
+  // Band order: [LL2 (3), LH2 (3), HL2 (3), HH2 (3)] = [low_y*low_x, high_y*low_x, low_y*high_x, high_y*high_x]
+  const H4 = H2 >> 1;
+  const W4 = W2 >> 1;
+  const hw2 = H2 * W2;
+  const hw4 = H4 * W4;
+  const low = [-0.125, 0.25, 0.75, 0.25, -0.125];
+  const high = [0.0, 0.0, -0.5, 1.0, -0.5];
+
+  const hLow = new Float32Array(3 * H2 * W4);
+  const hHigh = new Float32Array(3 * H2 * W4);
+  const clampIdx = (v, lim) => (v < 0 ? 0 : v >= lim ? lim - 1 : v);
+
+  for (let c = 0; c < 3; c++) {
+    const srcOff = c * hw2;
+    const dstOff = c * H2 * W4;
+    for (let y = 0; y < H2; y++) {
+      const rIn = srcOff + y * W2;
+      const rOut = dstOff + y * W4;
+      for (let x4 = 0; x4 < W4; x4++) {
+        let sL = 0.0;
+        let sH = 0.0;
+        const baseX = 2 * x4 - 2;
+        for (let k = 0; k < 5; k++) {
+          const val = ll1Warped[rIn + clampIdx(baseX + k, W2)];
+          sL += val * low[k];
+          sH += val * high[k];
+        }
+        hLow[rOut + x4] = sL;
+        hHigh[rOut + x4] = sH;
+      }
+    }
+  }
+
+  const out = new Float32Array(12 * hw4);
+  for (let c = 0; c < 3; c++) {
+    const inOff = c * H2 * W4;
+    const offLL = (0 + c) * hw4;
+    const offLH = (3 + c) * hw4;
+    const offHL = (6 + c) * hw4;
+    const offHH = (9 + c) * hw4;
+    for (let y4 = 0; y4 < H4; y4++) {
+      const baseY = 2 * y4 - 2;
+      const rDst = y4 * W4;
+      for (let x4 = 0; x4 < W4; x4++) {
+        let ll = 0.0, lh = 0.0, hl = 0.0, hh = 0.0;
+        for (let k = 0; k < 5; k++) {
+          const sy = clampIdx(baseY + k, H2);
+          const vL = hLow[inOff + sy * W4 + x4];
+          const vH = hHigh[inOff + sy * W4 + x4];
+          ll += vL * low[k];
+          lh += vL * high[k];
+          hl += vH * low[k];
+          hh += vH * high[k];
+        }
+        out[offLL + rDst + x4] = ll;
+        out[offLH + rDst + x4] = lh;
+        out[offHL + rDst + x4] = hl;
+        out[offHH + rDst + x4] = hh;
+      }
+    }
+  }
+  return out;
+}
+
+export function predictDetailFromYcbcrRefJs(ycbcrRef, flowHalf, padH, padW) {
+  // Exact match to C++ rv1_predict_detail_from_ycbcr_ref_mt for detail_channels=3 (luma Y plane)
+  const h2 = padH >> 1;
+  const w2 = padW >> 1;
+  const hw2 = h2 * w2;
+  const maxX = padW - 1;
+  const maxY = padH - 1;
+  const fxHalf = flowHalf.subarray(0, hw2);
+  const fyHalf = flowHalf.subarray(hw2, 2 * hw2);
+
+  const warpedY = new Float32Array(padH * padW);
+  for (let yf = 0; yf < padH; yf++) {
+    const yh = Math.min(yf >> 1, h2 - 1);
+    const fRow = yh * w2;
+    const dstRow = yf * padW;
+    for (let xh = 0; xh < w2; xh++) {
+      const dfx = 2.0 * fxHalf[fRow + xh];
+      const gy = Math.min(maxY, Math.max(0.0, yf + 2.0 * fyHalf[fRow + xh]));
+      const y0 = Math.floor(gy);
+      const y1 = Math.min(maxY, y0 + 1);
+      const wy = gy - y0;
+      const iwy = 1.0 - wy;
+      const r0 = y0 * padW;
+      const r1 = y1 * padW;
+
+      for (let sub = 0; sub < 2; sub++) {
+        const xf = 2 * xh + sub;
+        const gx = Math.min(maxX, Math.max(0.0, xf + dfx));
+        const x0 = Math.floor(gx);
+        const x1 = Math.min(maxX, x0 + 1);
+        const wx = gx - x0;
+        const iwx = 1.0 - wx;
+        warpedY[dstRow + xf] =
+          ycbcrRef[r0 + x0] * (iwx * iwy) +
+          ycbcrRef[r0 + x1] * (wx * iwy) +
+          ycbcrRef[r1 + x0] * (iwx * wy) +
+          ycbcrRef[r1 + x1] * (wx * wy);
+      }
+    }
+  }
+
+  // Forward 1-level LeGall 5/3 lifting DWT on warpedY -> [LH1_Y, HL1_Y, HH1_Y]
+  const sW = new Float32Array(padH * w2);
+  const dW = new Float32Array(padH * w2);
+  for (let y = 0; y < padH; y++) {
+    const rIn = y * padW;
+    const rOut = y * w2;
+    for (let x = 0; x < w2; x++) {
+      const evenCur = warpedY[rIn + 2 * x];
+      const oddCur = warpedY[rIn + 2 * x + 1];
+      const evenNext = x + 1 < w2 ? warpedY[rIn + 2 * (x + 1)] : evenCur;
+      dW[rOut + x] = oddCur - 0.5 * (evenCur + evenNext);
+    }
+    for (let x = 0; x < w2; x++) {
+      const evenCur = warpedY[rIn + 2 * x];
+      const dCur = dW[rOut + x];
+      const dPrev = x > 0 ? dW[rOut + x - 1] : dCur;
+      sW[rOut + x] = evenCur + 0.25 * (dCur + dPrev);
+    }
+  }
+
+  const out3 = new Float32Array(3 * hw2);
+  const lh1 = out3.subarray(0, hw2);
+  const hl1 = out3.subarray(hw2, 2 * hw2);
+  const hh1 = out3.subarray(2 * hw2, 3 * hw2);
+
+  for (let y = 0; y < h2; y++) {
+    const rEv = 2 * y * w2;
+    const rOd = (2 * y + 1) * w2;
+    const rNextEv = (y + 1 < h2 ? 2 * (y + 1) : 2 * y) * w2;
+    const dst = y * w2;
+    for (let x = 0; x < w2; x++) {
+      lh1[dst + x] = sW[rOd + x] - 0.5 * (sW[rEv + x] + sW[rNextEv + x]);
+      hh1[dst + x] = dW[rOd + x] - 0.5 * (dW[rEv + x] + dW[rNextEv + x]);
+    }
+  }
+  for (let y = 0; y < h2; y++) {
+    const rEv = 2 * y * w2;
+    const dst = y * w2;
+    const prevRow = (y > 0 ? y - 1 : 0) * w2;
+    for (let x = 0; x < w2; x++) {
+      hl1[dst + x] = dW[rEv + x] + 0.25 * (hh1[dst + x] + hh1[prevRow + x]);
+    }
+  }
+  return out3;
+}
+
+export function quantizeContinuousLumaDetailJs(detail3, step, qWireOrNull = null) {
+  const hw2 = detail3.length / 3;
+  const out = new Int32Array(detail3.length);
+  const scales = [step, step, step * 1.35];
+  if (qWireOrNull) {
+    // Exact match to C++ rv1_inv_dwt_2level_v13_mt in-place DPB update: q + trunc((pred/step) +- 0.5)
+    for (let c = 0; c < 3; c++) {
+      const inv = 1.0 / scales[c];
+      const off = c * hw2;
+      for (let i = 0; i < hw2; i++) {
+        const pOnly = detail3[off + i] - qWireOrNull[off + i] * scales[c];
+        const v = pOnly * inv;
+        out[off + i] = qWireOrNull[off + i] + Math.trunc(v + (v >= 0.0 ? 0.5 : -0.5));
+      }
+    }
+    return out;
+  }
+  for (let c = 0; c < 3; c++) {
+    const inv = 1.0 / scales[c];
+    const off = c * hw2;
+    for (let i = 0; i < hw2; i++) {
+      const w = detail3[off + i] * inv;
+      out[off + i] = Math.trunc(w + (w >= 0.0 ? 0.5 : -0.5));
+    }
+  }
+  return out;
+}
+
+function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeights) {
+  const motionCh = 32;
+  const vH = padH >> 5;
+  const vW = padW >> 5;
+  const vHw = vH * vW;
+  const yH = padH >> 4;
+  const yW = padW >> 4;
+  const yHw = yH * yW;
+  const h8 = padH >> 3;
+  const w8 = padW >> 3;
+  const h4 = padH >> 2;
+  const w4 = padW >> 2;
+  const hw4 = h4 * w4;
+  const h2 = padH >> 1;
+  const w2 = padW >> 1;
+
+  const vLogScale = clientWeights["motion.v_log_scale"].data;
+  const vSidx = new Uint8Array(motionCh * vHw);
+  for (let c = 0; c < motionCh; c++) {
+    const idx = sigmaToScaleIdx(Math.exp(Math.min(3.6, Math.max(-2.2, vLogScale[c]))));
+    vSidx.fill(idx, c * vHw, (c + 1) * vHw);
+  }
+  const vInt = ransDecodeGaussianIdxMt(segMotion, vSidx, motionCh * vHw);
+  const gvDec = interpLogGainDec(clientWeights["log_gain_v_dec"], qLevel, motionCh);
+  const vHat = new Float32Array(motionCh * vHw);
+  for (let c = 0; c < motionCh; c++) {
+    const gv = gvDec[c];
+    const off = c * vHw;
+    for (let i = 0; i < vHw; i++) vHat[off + i] = vInt[off + i] * gv;
+  }
+
+  // ms_stage1: Conv3x3(32->256) -> PixelShuffle(2) [64, yH, yW] -> GELU -> DepthwiseResBlock(64)
+  let h16 = conv3x3Dense(
+    vHat, 32, 256, vH, vW,
+    clientWeights["motion.ms_stage1.0.weight"].data,
+    clientWeights["motion.ms_stage1.0.bias"].data
+  );
+  h16 = pixelShuffle2x(h16, 64, vH, vW);
+  for (let i = 0; i < h16.length; i++) h16[i] = geluScalar(h16[i]);
+  h16 = resBlockCpu(
+    h16, 64, yH, yW,
+    clientWeights["motion.ms_stage1.3.dw.weight"].data,
+    clientWeights["motion.ms_stage1.3.pw.weight"].data,
+    clientWeights["motion.ms_stage1.3.pw.bias"].data
+  );
+  const tempEntCtx = h16.subarray(0, 48 * yHw);
+
+  // ms_stage2: Conv1x1(64->192) -> PixelShuffle(2) [48, h8, w8] -> GELU -> Conv3x3(48->104 or 56) -> PixelShuffle(2)
+  let h8Feat = conv1x1(
+    h16, 64, 192, yH, yW,
+    clientWeights["motion.ms_stage2.0.weight"].data,
+    clientWeights["motion.ms_stage2.0.bias"].data,
+    0
+  );
+  h8Feat = pixelShuffle2x(h8Feat, 48, yH, yW);
+  for (let i = 0; i < h8Feat.length; i++) h8Feat[i] = geluScalar(h8Feat[i]);
+
+  const ms2OutW = clientWeights["motion.ms_stage2.3.weight"];
+  const ms2OutCh = ms2OutW.shape[0] >> 2; // 26 in v1.5 (2 flow + 12 alpha + 12 m_ctx), 14 in v1.4
+  let raw = conv3x3Dense(
+    h8Feat, 48, ms2OutW.shape[0], h8, w8,
+    ms2OutW.data,
+    clientWeights["motion.ms_stage2.3.bias"].data
+  );
+  raw = pixelShuffle2x(raw, ms2OutCh, h8, w8);
+
+  const flowH4 = raw.subarray(0, 2 * hw4);
+  const flowHalf = bilinearUpsampleAlignCorners(flowH4, 2, h4, w4, h2, w2, 2.0);
+  const alpha = new Float32Array(12 * hw4);
+  const hasWarpRefine = Boolean(clientWeights["motion.warp_refine.0.weight"]) && ms2OutCh >= 26;
+  for (let i = 0; i < 12 * hw4; i++) {
+    const rVal = raw[2 * hw4 + i];
+    if (hasWarpRefine) {
+      const sig = 1.0 / (1.0 + Math.exp(-(rVal + 2.6)));
+      alpha[i] = Math.min(1.0, Math.max(0.0, sig * 1.08 - 0.03));
+    } else {
+      alpha[i] = 1.0 / (1.0 + Math.exp(-(rVal + 2.5)));
+    }
+  }
+
+  const ll1Warped = warpLatentBorder(ll1Ref, 3, h2, w2, flowHalf);
+  const bWarp = forwardDwt53Stride2Replicate(ll1Warped, h2, w2);
+
+  if (hasWarpRefine) {
+    const mCtx = raw.subarray(14 * hw4, 26 * hw4);
+    const inRef = concatFloat32(bWarp, mCtx);
+    let wr = conv1x1(
+      inRef, 24, 24, h4, w4,
+      clientWeights["motion.warp_refine.0.weight"].data,
+      clientWeights["motion.warp_refine.0.bias"].data,
+      1
+    );
+    wr = resBlockCpu(
+      wr, 24, h4, w4,
+      clientWeights["motion.warp_refine.2.dw.weight"].data,
+      clientWeights["motion.warp_refine.2.pw.weight"].data,
+      clientWeights["motion.warp_refine.2.pw.bias"].data
+    );
+    const bDelta = conv1x1(
+      wr, 24, 12, h4, w4,
+      clientWeights["motion.warp_refine.3.weight"].data,
+      clientWeights["motion.warp_refine.3.bias"].data,
+      0
+    );
+    for (let i = 0; i < bWarp.length; i++) bWarp[i] += bDelta[i];
+  }
+
+  const bPred = new Float32Array(12 * hw4);
+  for (let i = 0; i < 12 * hw4; i++) {
+    bPred[i] = alpha[i] * bWarp[i];
+  }
+  for (let i = 0; i < hw4; i++) {
+    bPred[i] += (1.0 - alpha[i]) * 0.5;
+  }
+  return { bPred, flowHalf, tempEntCtx };
+}
+
+export function runCrossBandDetailPredictorCpu(bHat, padH, padW, clientWeights) {
+  if (!clientWeights["detail_predictor.in_proj.weight"]) return null;
+  const h4 = padH >> 2;
+  const w4 = padW >> 2;
+  let df = conv1x1(
+    bHat, 12, 24, h4, w4,
+    clientWeights["detail_predictor.in_proj.weight"].data,
+    clientWeights["detail_predictor.in_proj.bias"].data,
+    1
+  );
+  df = resBlockCpu(
+    df, 24, h4, w4,
+    clientWeights["detail_predictor.res.dw.weight"].data,
+    clientWeights["detail_predictor.res.pw.weight"].data,
+    clientWeights["detail_predictor.res.pw.bias"].data
+  );
+  const dUp = conv1x1(
+    df, 24, 12, h4, w4,
+    clientWeights["detail_predictor.out_proj.weight"].data,
+    clientWeights["detail_predictor.out_proj.bias"].data,
+    0
+  );
+  return pixelShuffle2x(dUp, 3, h4, w4);
+}
+
 export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   const t0 = performance.now();
   const parsed = parseRv1Nal(uint8Nal);
-  if (parsed.hasMotion) {
-    throw new Error("Standalone browser demo currently decodes intra keyframes (.rv1 I-NAL)");
-  }
 
   const masterSecret = options.masterSecretBytes || null;
   const expectedStcSignature = options.expectedStcSignatureBytes || null;
   const expectedProvenanceDigest = options.expectedProvenanceDigestBytes || null;
+  const gopAnchorDigest = options.gopAnchorDigestBytes || null;
+  const refFrameDigest = options.refFrameDigestBytes || null;
+  const ll1Ref = options.ll1Ref || null;
+  const qDetailRef = options.qDetailRef || null;
+  const ycbcrRef = options.ycbcrRef || null;
+
   const subkeys = masterSecret ? deriveGopSubkeys(masterSecret, parsed.gopId) : null;
   const signKey = subkeys ? subkeys.kEnc : null;
   const frameNonceBig = (BigInt(parsed.gopId) << 32n) | BigInt(parsed.frameIdx);
@@ -1083,6 +1741,20 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
     for (let i = 0; i < zHw; i++) zHat[base + i] = zInt[base + i] + zm;
   }
 
+  // 1b. P-Frame Motion Decode (when hasMotion && ll1Ref available)
+  let bPred = null;
+  let flowHalf = null;
+  let tempEntCtx = null;
+  if (parsed.hasMotion && parsed.segMotion.length > 0) {
+    if (!ll1Ref) {
+      throw new Error(`P-frame ${parsed.frameIdx} requires causal GOP reference frame ${parsed.refIdx} LL1 buffer`);
+    }
+    const mot = decodeMotionPframeJs(parsed.segMotion, parsed.qLevel, parsed.padH, parsed.padW, ll1Ref, clientWeights);
+    bPred = mot.bPred;
+    flowHalf = mot.flowHalf;
+    tempEntCtx = mot.tempEntCtx;
+  }
+
   // 2. Hyperprior Synthesis hyper.h_s: [64, H/64, W/64] -> [144, H/16, W/16]
   let h = conv3x3Dense(
     zHat, 64, 256, zH, zW,
@@ -1097,11 +1769,14 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   );
   phi = pixelShuffle2x(phi, 144, zH * 2, zW * 2);
 
-  // Fuse prior psi = prior_fuse([phi (144), zeros(48)]) -> [128, yH, yW]
-  const phiPlusZero = new Float32Array((144 + 48) * yHw);
-  phiPlusZero.set(phi, 0);
+  // Fuse prior psi = prior_fuse([phi (144), tempEntCtx or zeros(48)]) -> [128, yH, yW]
+  const phiPlusCtx = new Float32Array((144 + 48) * yHw);
+  phiPlusCtx.set(phi, 0);
+  if (tempEntCtx) {
+    phiPlusCtx.set(tempEntCtx, 144 * yHw);
+  }
   const psi = conv1x1(
-    phiPlusZero, 192, 128, yH, yW,
+    phiPlusCtx, 192, 128, yH, yW,
     clientWeights["context.prior_fuse.0.weight"].data,
     clientWeights["context.prior_fuse.0.bias"].data,
     1
@@ -1261,20 +1936,34 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   }
   const tBaseMs = performance.now() - t0;
 
-  // 4. Segment 3 4:2:0 Luma Detail 2D-Context rANS + Wet-Paper STC Provenance Verification
+  // 4. Segment 3 4:2:0 Luma Detail 2D-Context rANS + Full-GOP ML-DSA-65 / Merkle Wet-Paper STC
   const tDet0 = performance.now();
   const halfH = parsed.padH >> 1;
   const halfW = parsed.padW >> 1;
   let qDetail = null;
+  let warpPred3 = null;
   let stcExtracted = null;
-  const computedDigest = computeProvenanceDigest(parsed, options.gopAnchorDigestBytes || null);
+  const computedDigest = computeProvenanceDigest(parsed, gopAnchorDigest);
   let provenanceVerified = null;
+
+  const isDetailInter = Boolean(parsed.flags & FLAG_DETAIL_INTER);
+  const isFlowWarpedDetail = Boolean(parsed.flags & FLAG_DETAIL_FLOW_WARP);
+  const hasDetailPriorWeights = Boolean(clientWeights["detail_predictor.in_proj.weight"]);
+  const needsBaseDetailPrior = hasDetailPriorWeights && (!parsed.hasDetail || !isDetailInter);
 
   if (parsed.hasDetail) {
     qDetail = ransDecodeDetail2dMt(parsed.segDetail, 3, halfH, halfW, signKey, frameNonceBig);
     if (parsed.hasStc && subkeys) {
-      stcExtracted = extractWetPaperStcSubbands(qDetail, halfH, halfW, subkeys.kSteg, parsed.stcPayloadLen);
-      if (expectedStcSignature && expectedProvenanceDigest) {
+      const kStegF = deriveFrameStegKey(subkeys.kSteg, parsed.frameIdx);
+      stcExtracted = extractWetPaperStcSubbands(qDetail, halfH, halfW, kStegF, parsed.stcPayloadLen);
+      if (parsed.stcPayloadLen === 32 && gopAnchorDigest) {
+        const expectedTag = computePframeMerkleTag(subkeys.kAuth, gopAnchorDigest, refFrameDigest, computedDigest);
+        let ok = stcExtracted.length === 32;
+        for (let i = 0; ok && i < 32; i++) {
+          if (stcExtracted[i] !== expectedTag[i]) ok = false;
+        }
+        provenanceVerified = ok;
+      } else if (expectedStcSignature && expectedProvenanceDigest) {
         let sigOk = stcExtracted.length === expectedStcSignature.length;
         for (let i = 0; sigOk && i < stcExtracted.length; i++) {
           if (stcExtracted[i] !== expectedStcSignature[i]) sigOk = false;
@@ -1286,13 +1975,27 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
         provenanceVerified = sigOk && digOk;
       }
     }
+
+    if (isDetailInter && !isFlowWarpedDetail && qDetailRef && qDetailRef.length === qDetail.length) {
+      const sumQ = new Int32Array(qDetail.length);
+      for (let i = 0; i < qDetail.length; i++) sumQ[i] = qDetail[i] + qDetailRef[i];
+      qDetail = sumQ;
+    } else if (isFlowWarpedDetail && ycbcrRef && flowHalf) {
+      warpPred3 = predictDetailFromYcbcrRefJs(ycbcrRef, flowHalf, parsed.padH, parsed.padW);
+    }
   }
   const tDetailMs = performance.now() - tDet0;
 
   return {
     parsed,
     yHat,
+    bPred,
+    flowHalf,
     qDetail,
+    warpPred3,
+    isDetailInter,
+    isFlowWarpedDetail,
+    needsBaseDetailPrior,
     computedDigest,
     stcExtracted,
     provenanceVerified,
@@ -1382,7 +2085,17 @@ function invLift1LevelCpu(LL, LH, HL, HH, halfH, halfW) {
   return out;
 }
 
-export function synthesizeAndReconstructCpu(yHat, qDetail, detailStep, padH, padW, origH, origW, clientWeights) {
+export function synthesizeAndReconstructCpu(
+  yHat,
+  qDetail,
+  detailStep,
+  padH,
+  padW,
+  origH,
+  origW,
+  clientWeights,
+  extra = {}
+) {
   const h16 = padH >> 4;
   const w16 = padW >> 4;
   let h = conv1x1(
@@ -1411,7 +2124,11 @@ export function synthesizeAndReconstructCpu(yHat, qDetail, detailStep, padH, pad
   const h4 = padH >> 2;
   const w4 = padW >> 2;
   const hw4 = h4 * w4;
-  for (let i = 0; i < hw4; i++) bHat[i] += 0.5; // I-frame neutral_base_prior on LL2_Y
+  if (extra.bPred) {
+    for (let i = 0; i < bHat.length; i++) bHat[i] += extra.bPred[i];
+  } else {
+    for (let i = 0; i < hw4; i++) bHat[i] += 0.5; // I-frame neutral_base_prior on LL2_Y
+  }
 
   const ll1 = invLift1LevelCpu(
     bHat.subarray(0, 3 * hw4),
@@ -1424,17 +2141,49 @@ export function synthesizeAndReconstructCpu(yHat, qDetail, detailStep, padH, pad
   const h2 = padH >> 1;
   const w2 = padW >> 1;
   const hw2 = h2 * w2;
+  const hasDetailStream = Boolean(qDetail);
+  const isDetailInter = Boolean(extra.isDetailInter);
+  const isFlowWarpedDetail = Boolean(extra.isFlowWarpedDetail);
+  const warpPred3 = extra.warpPred3 || null;
+  const needsBasePrior = Boolean(clientWeights["detail_predictor.in_proj.weight"]) && (!hasDetailStream || !isDetailInter);
+  const dBasePred = needsBasePrior ? runCrossBandDetailPredictorCpu(bHat, padH, padW, clientWeights) : null;
+
+  let pred3 = null;
+  if (!hasDetailStream) {
+    pred3 = dBasePred;
+  } else if (isDetailInter && isFlowWarpedDetail) {
+    pred3 = warpPred3;
+  } else if (!isDetailInter && isFlowWarpedDetail) {
+    if (dBasePred && warpPred3) {
+      pred3 = new Float32Array(3 * hw2);
+      for (let i = 0; i < pred3.length; i++) pred3[i] = 0.35 * dBasePred[i] + 0.65 * warpPred3[i];
+    } else {
+      pred3 = warpPred3 || dBasePred;
+    }
+  } else if (!isDetailInter) {
+    pred3 = dBasePred;
+  }
+
   const lh1 = new Float32Array(3 * hw2);
   const hl1 = new Float32Array(3 * hw2);
   const hh1 = new Float32Array(3 * hw2);
-  if (qDetail) {
-    const sHH = detailStep * 1.35;
-    for (let i = 0; i < hw2; i++) {
-      lh1[i] = qDetail[i] * detailStep;
-      hl1[i] = qDetail[hw2 + i] * detailStep;
-      hh1[i] = qDetail[2 * hw2 + i] * sHH;
-    }
+  const lumaRec3 = new Float32Array(3 * hw2);
+  const sHH = detailStep * 1.35;
+  for (let i = 0; i < hw2; i++) {
+    const pLH = pred3 ? pred3[i] : 0.0;
+    const pHL = pred3 ? pred3[hw2 + i] : 0.0;
+    const pHH = pred3 ? pred3[2 * hw2 + i] : 0.0;
+    const qLH = qDetail ? qDetail[i] * detailStep : 0.0;
+    const qHL = qDetail ? qDetail[hw2 + i] * detailStep : 0.0;
+    const qHH = qDetail ? qDetail[2 * hw2 + i] * sHH : 0.0;
+    lh1[i] = pLH + qLH;
+    hl1[i] = pHL + qHL;
+    hh1[i] = pHH + qHH;
+    lumaRec3[i] = lh1[i];
+    lumaRec3[hw2 + i] = hl1[i];
+    lumaRec3[2 * hw2 + i] = hh1[i];
   }
+
   const ycbcr = invLift1LevelCpu(ll1, lh1, hl1, hh1, h2, w2);
 
   const padHw = padH * padW;
@@ -1454,6 +2203,14 @@ export function synthesizeAndReconstructCpu(yHat, qDetail, detailStep, padH, pad
       rgba[dst + 2] = Math.round(Math.min(1.0, Math.max(0.0, bRaw)) * 255.0);
       rgba[dst + 3] = 255;
     }
+  }
+
+  if (extra.returnRefs) {
+    let qDetailDpb = qDetail;
+    if (hasDetailStream && qDetail && pred3) {
+      qDetailDpb = quantizeContinuousLumaDetailJs(lumaRec3, detailStep, qDetail);
+    }
+    return { rgba, ll1, ycbcr, qDetailDpb };
   }
   return rgba;
 }

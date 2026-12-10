@@ -84,10 +84,12 @@ def export_full_client_to_webgpu(
     """Pack all client-side entropy, motion-decode, variable-rate gain & synthesis weights for browser .rv1 decoding."""
     client_prefixes = (
         "decoder.",
+        "detail_predictor.",
         "hyper.h_s.",
         "context.",
         "motion.ms_stage1.",
         "motion.ms_stage2.",
+        "motion.warp_refine.",
         "motion.v_log_scale",
         "z_mean",
         "z_log_scale",
@@ -96,7 +98,7 @@ def export_full_client_to_webgpu(
     )
     selected = [(k, v) for k, v in codec.state_dict().items() if k.startswith(client_prefixes)]
     return _pack_named_tensors(
-        selected, out_bin_path, out_manifest_path, dtype=dtype, fmt_name="rv1_webgpu_client_v14"
+        selected, out_bin_path, out_manifest_path, dtype=dtype, fmt_name="rv1_webgpu_client_v15"
     )
 
 

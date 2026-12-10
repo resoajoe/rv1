@@ -83,6 +83,59 @@ def log_sigmas_to_scale_indices_torch(log_sigmas: torch.Tensor) -> torch.Tensor:
     return torch.clamp(idx, 0, 63).to(torch.uint8)
 
 
+def scale_indices_to_sigmas_torch(sidx: torch.Tensor) -> torch.Tensor:
+    """Exact inverse of log_sigmas_to_scale_indices_torch matching the 64-entry C++/JS rANS Gaussian table."""
+    return torch.exp(sidx.float() / 10.6848905 - 2.207274913)
+
+
+def q_level_to_lambda(q_level: float) -> float:
+    """Continuous log-linear Lagrange multiplier lambda(q) across q in [0.0, 3.0] matching DEFAULT_RD_SCHEDULE."""
+    q = max(0.0, min(3.0, float(q_level)))
+    return 0.0020 * (67.5 ** (q / 3.0))
+
+
+def rdoq_gaussian_quantize(
+    delta: torch.Tensor,
+    sigma: torch.Tensor,
+    g_dec: Optional[torch.Tensor],
+    q_level: float,
+    kappa: float = 0.24,
+) -> torch.Tensor:
+    """
+    Encoder-only closed-form Bayesian Rate-Distortion Optimized Quantization (RDOQ).
+    Uses exact overflow/NaN-free quadratic Gaussian differential Shannon rate
+    DeltaR(k) = k^2 / (2 * ln(2) * (sigma^2 + 1/12)) so Apple Metal MPS fast-math never
+    overflows torch.erf() at high-rate q=3.0 symbols.
+    """
+    d_f = delta.float()
+    s_f = torch.clamp(sigma.float(), min=0.11, max=40.0)
+    # Differential rate cost R(k) - R(0) in bits (exact, overflow-free across all hardware backends)
+    rate_coeff = 0.7213475204444817 / (s_f * s_f + 0.08333333333333333)
+
+    lmbda_pix = q_level_to_lambda(q_level) * (255.0 ** 2) * kappa
+    if g_dec is not None:
+        w_dist = lmbda_pix * (g_dec.float() ** 2)
+    else:
+        w_dist = lmbda_pix
+
+    k_round = torch.round(d_f)
+    abs_r = torch.abs(k_round)
+    k_trunc = torch.sign(k_round) * torch.clamp(abs_r - 1.0, min=0.0)
+    k_zero = torch.zeros_like(d_f)
+
+    r_round = torch.clamp(rate_coeff * (k_round * k_round), max=16.0)
+    r_trunc = torch.clamp(rate_coeff * (k_trunc * k_trunc), max=16.0)
+
+    j_round = r_round + w_dist * ((d_f - k_round) ** 2)
+    j_trunc = r_trunc + w_dist * ((d_f - k_trunc) ** 2)
+    j_zero = w_dist * (d_f * d_f)
+
+    best_k = torch.where(j_trunc < j_round, k_trunc, k_round)
+    best_j = torch.minimum(j_trunc, j_round)
+    best_k = torch.where(j_zero <= best_j, k_zero, best_k)
+    return best_k
+
+
 # =====================================================================
 # 2. DETERMINISTIC 2D LEGALL 5/3 LIFTING DWT (FLOAT & EXACT INTEGER)
 # =====================================================================
@@ -292,36 +345,89 @@ class LightweightSynthesisDecoder(nn.Module):
         return self.ps2(self.up2(self.res2c(self.res2b(self.res2a(h)))))
 
 
+class CrossBandDetailPredictor(nn.Module):
+    """
+    v1.5 Ultra-Lightweight Cross-Band Base-to-Detail Predictor (1,428 params = 2.86 KB FP16).
+    Maps reconstructed Level-2 DWT base subbands `b_hat` [B, 12, H/4, W/4] -> continuous
+    Level-1 luma detail prior `(LH1_Y, HL1_Y, HH1_Y)` [B, 3, H/2, W/2].
+    - Synthesizes crisp Level-1 luma step edges even when Segment 3 is dropped by an SFU.
+    - Reduces Segment-3 detail residual bitrate while keeping Wet-Paper STC (h=7) lossless.
+    - Maps 1:1 onto existing WebGPU compute kernels (`pw1x1`, `dw3x3`, `ps2x`).
+    """
+
+    def __init__(self, base_ch: int = 12, feat_ch: int = 24, det_ch: int = 3):
+        super().__init__()
+        self.in_proj = nn.Conv2d(base_ch, feat_ch, kernel_size=1)
+        self.in_act = nn.GELU()
+        self.res = DepthwiseResBlock(feat_ch)
+        self.out_proj = nn.Conv2d(feat_ch, det_ch * 4, kernel_size=1)
+        self.ps = nn.PixelShuffle(2)
+        nn.init.normal_(self.out_proj.weight, mean=0.0, std=0.002)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, b_hat: torch.Tensor) -> torch.Tensor:
+        return self.ps(self.out_proj(self.res(self.in_act(self.in_proj(b_hat)))))
+
+
 # =====================================================================
 # 4. PHASE-COHERENT 2-SCALE WAVELET MOTION & HIERARCHICAL GOP ALLOCATION
 # =====================================================================
+_GOP_REFERENCED_CACHE: Dict[int, frozenset[int]] = {}
+
+
+def validate_gop_size(gop_size: int) -> int:
+    """Validate closed-GOP pyramid size (1 <= gop_size <= 256 so index-table ref_idx fits uint8)."""
+    gs = int(gop_size)
+    if gs < 1 or gs > 256:
+        raise ValueError(f"gop_size must be in [1, 256], got {gop_size}")
+    return gs
+
+
 def get_gop_reference(frame_idx: int, gop_size: int = 32) -> Optional[int]:
     """
-    Low-Delay Hierarchical Anchor Pyramid (zero B-frame reordering delay, max <= 4 hops).
-    For gop_size=32, returns the causal reference index < frame_idx (or None for I-frame 0).
+    Low-Delay Hierarchical Anchor Pyramid (zero B-frame reordering delay, causal ref < local_idx).
+    Generalized dyadic structure across any `gop_size` in [1, 256] (max <= 4 hops for gop_size=32),
+    guaranteeing every odd frame is a non-referenced leaf and every reference targets an even/key anchor.
     """
-    local_idx = frame_idx % gop_size
+    gs = validate_gop_size(gop_size)
+    local_idx = frame_idx % gs
     if local_idx == 0:
         return None
-    if local_idx in (8, 16):
-        return 0
-    if local_idx == 24:
-        return 16
+    if local_idx % 16 == 0:
+        return max(0, local_idx - 16)
+    if local_idx % 8 == 0:
+        return local_idx - 8
     if local_idx % 8 == 4:
         return local_idx - 4
     if local_idx % 4 == 2:
         return local_idx - 2
-    if local_idx == 31:
-        return 28
+    if local_idx % 32 == 31:
+        return local_idx - 3
     return local_idx - 1
+
+
+def get_gop_referenced_indices(gop_size: int = 32) -> frozenset[int]:
+    """Derive exact set of retained DPB reference frame indices directly from `get_gop_reference`."""
+    gs = validate_gop_size(gop_size)
+    cached = _GOP_REFERENCED_CACHE.get(gs)
+    if cached is None:
+        refs = set()
+        for idx in range(1, gs):
+            r = get_gop_reference(idx, gs)
+            if r is not None:
+                refs.add(r)
+        cached = frozenset(refs)
+        _GOP_REFERENCED_CACHE[gs] = cached
+    return cached
 
 
 def compute_gop_hop_depth(frame_idx: int, gop_size: int = 32) -> int:
     """Compute exact temporal warp hop depth for any frame index in GOP."""
+    gs = validate_gop_size(gop_size)
     hops = 0
-    cur = frame_idx % gop_size
+    cur = frame_idx % gs
     while cur != 0:
-        ref = get_gop_reference(cur, gop_size)
+        ref = get_gop_reference(cur, gs)
         assert ref is not None and ref < cur
         cur = ref
         hops += 1
@@ -329,30 +435,29 @@ def compute_gop_hop_depth(frame_idx: int, gop_size: int = 32) -> int:
 
 
 def is_gop_reference_frame(frame_idx: int, gop_size: int = 32) -> bool:
-    """Return True iff another frame in the GOP references `frame_idx` (even indices in 32-GOP)."""
-    local_idx = frame_idx % gop_size
-    return (local_idx % 2) == 0 and local_idx != (gop_size - 1)
+    """Return True iff at least one subsequent frame in the GOP references `frame_idx`."""
+    gs = validate_gop_size(gop_size)
+    return (frame_idx % gs) in get_gop_referenced_indices(gs)
 
 
 def get_gop_frame_qp(
     q_base: float, detail_step_base: float, frame_idx: int, gop_size: int = 32
 ) -> Tuple[float, float]:
     """
-    Hierarchical temporal R-D allocation across the 4-hop causal GOP pyramid:
+    Hierarchical temporal R-D allocation across the causal GOP pyramid:
     boosts keyframe/anchor fidelity (reducing downstream prediction residual) while assigning
-    coarser quantization to non-referenced hop-4 leaf frames (50% of GOP, zero error propagation).
+    coarser quantization to ALL non-referenced odd leaf frames (50% of GOP, zero error propagation).
     """
+    if not is_gop_reference_frame(frame_idx, gop_size):
+        return max(0.0, q_base - 0.52), detail_step_base * 2.00
     hops = compute_gop_hop_depth(frame_idx, gop_size)
     if hops == 0:
-        return min(3.0, q_base + 0.19), detail_step_base * 0.92
+        return min(3.0, q_base + 0.24), detail_step_base * 0.90
     if hops == 1:
-        return q_base, detail_step_base * 1.08
+        return min(3.0, q_base + 0.04), detail_step_base * 1.06
     if hops == 2:
-        return max(0.0, q_base - 0.12), detail_step_base * 1.25
-    if hops == 3:
-        return max(0.0, q_base - 0.24), detail_step_base * 1.48
-    # Hop 4: disposable non-referenced odd leaf frames
-    return max(0.0, q_base - 0.38), detail_step_base * 1.80
+        return max(0.0, q_base - 0.16), detail_step_base * 1.28
+    return max(0.0, q_base - 0.32), detail_step_base * 1.55
 
 
 class QuantizedLatentMotionCodec(nn.Module):
@@ -407,11 +512,21 @@ class QuantizedLatentMotionCodec(nn.Module):
             nn.Conv2d(64, 48 * 4, kernel_size=1),
             nn.PixelShuffle(2),  # H/8
             nn.GELU(),
-            nn.Conv2d(48, (2 + base_ch) * 4, kernel_size=3, padding=1),
-            nn.PixelShuffle(2),  # H/4
+            nn.Conv2d(48, (2 + 2 * base_ch) * 4, kernel_size=3, padding=1),
+            nn.PixelShuffle(2),  # H/4 -> 2 flow + 12 alpha + 12 m_ctx
         )
         nn.init.normal_(self.ms_stage2[-2].weight, mean=0.0, std=0.002)
         nn.init.zeros_(self.ms_stage2[-2].bias)
+
+        # v1.5 High-Frequency Wavelet Warp Deblur Head (restores bilinearly attenuated LH2/HL2/HH2 phase)
+        self.warp_refine = nn.Sequential(
+            nn.Conv2d(base_ch * 2, 24, kernel_size=1),
+            nn.GELU(),
+            DepthwiseResBlock(24),
+            nn.Conv2d(24, base_ch, kernel_size=1),
+        )
+        nn.init.zeros_(self.warp_refine[-1].weight)
+        nn.init.zeros_(self.warp_refine[-1].bias)
         self.v_log_scale = nn.Parameter(torch.zeros(1, motion_ch, 1, 1))
 
         # Fixed 1-call 5x5 stride-2 LeGall 5/3 filter bank
@@ -446,6 +561,7 @@ class QuantizedLatentMotionCodec(nn.Module):
             grid = torch.stack([nx, ny], dim=-1)
             if grid.shape[0] != B:
                 grid = grid.expand(B, H, W, 2)
+            # Note: nx, ny are already clamped to [-1.0, 1.0] (exact border clamping); use "zeros" for Apple MPS support!
             return F.grid_sample(y_ref, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
 
         ys = torch.arange(H, device=device, dtype=dtype).view(1, H, 1).expand(B, H, W)
@@ -501,21 +617,29 @@ class QuantizedLatentMotionCodec(nn.Module):
 
     def decode_flow_and_alpha(
         self, h16: torch.Tensor, target_hw: Tuple[int, int]
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Lightweight H/16 -> H/4 flow + alpha head (runs before heavy H/2 grid_sample)."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Lightweight H/16 -> H/4 flow + unity-capable alpha + motion context head."""
         raw = self.ms_stage2(h16)
         flow_half = F.interpolate(raw[:, :2], size=target_hw, mode="bilinear", align_corners=True) * 2.0
-        alpha = torch.sigmoid(raw[:, 2:] + 2.5)
-        return flow_half, alpha
+        # Stretched sigmoid reaches exact 1.000 in static/smooth regions (eliminating artificial 8% gray leak)
+        alpha = torch.clamp(torch.sigmoid(raw[:, 2 : 2 + self.base_ch] + 2.6) * 1.08 - 0.03, 0.0, 1.0)
+        m_ctx = raw[:, 2 + self.base_ch :]
+        return flow_half, alpha, m_ctx
 
     def warp_and_dwt_base(
-        self, ll1_ref_hat: torch.Tensor, flow_half: torch.Tensor, alpha: torch.Tensor
+        self,
+        ll1_ref_hat: torch.Tensor,
+        flow_half: torch.Tensor,
+        alpha: torch.Tensor,
+        m_ctx: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Heavy H/2 bilinear warp + 5x5 stride-2 5/3 DWT (pipelined directly before neural synthesis)."""
+        """Heavy H/2 bilinear warp + 5x5 stride-2 5/3 DWT + H/4 wavelet deblur refiner."""
         ll1_warped = self.warp_latent(ll1_ref_hat, flow_half)
         lp = F.pad(ll1_warped, (2, 2, 2, 2), mode="replicate")
         w53 = self.dwt53_weight if self.dwt53_weight.dtype == ll1_warped.dtype else self.dwt53_weight.to(dtype=ll1_warped.dtype)
         b_warp = F.conv2d(lp, w53, stride=2, padding=0)
+        if m_ctx is not None:
+            b_warp = b_warp + self.warp_refine(torch.cat([b_warp, m_ctx], dim=1))
         if not b_warp.requires_grad:
             b_pred = alpha * b_warp
             b_pred[:, 0:1] = b_pred[:, 0:1] + (1.0 - alpha[:, 0:1]) * 0.5
@@ -527,8 +651,8 @@ class QuantizedLatentMotionCodec(nn.Module):
     def decode_stage2(
         self, h16: torch.Tensor, ll1_ref_hat: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        flow_half, alpha = self.decode_flow_and_alpha(h16, ll1_ref_hat.shape[-2:])
-        b_pred, ll1_warped = self.warp_and_dwt_base(ll1_ref_hat, flow_half, alpha)
+        flow_half, alpha, m_ctx = self.decode_flow_and_alpha(h16, ll1_ref_hat.shape[-2:])
+        b_pred, ll1_warped = self.warp_and_dwt_base(ll1_ref_hat, flow_half, alpha, m_ctx)
         return b_pred, flow_half, ll1_warped, alpha
 
     def decode_with_context(
@@ -934,6 +1058,7 @@ class ResoaV1Codec(nn.Module):
         self.hyper = HyperpriorCodec(latent_ch=latent_ch, hyper_ch=hyper_ch, out_ch=144)
         self.context = SCCharmContextModel(latent_ch=latent_ch, phi_ch=144, temp_ctx_ch=48)
         self.decoder = LightweightSynthesisDecoder(latent_ch=latent_ch, out_ch=12)
+        self.detail_predictor = CrossBandDetailPredictor(base_ch=12, feat_ch=24, det_ch=3)
 
         self.z_mean = nn.Parameter(torch.zeros(1, hyper_ch, 1, 1))
         self.z_log_scale = nn.Parameter(torch.zeros(1, hyper_ch, 1, 1))
@@ -1075,26 +1200,38 @@ class ResoaV1Codec(nn.Module):
         bpp_z = -torch.sum(torch.log2(p_z)) / num_pixels
         total_bpp = bpp_r + bpp_z + bpp_m
 
-        # 6. Inverse Variable-Rate Gain + Lightweight Synthesis & 2-Level Inverse DWT
+        # 6. Inverse Variable-Rate Gain + Lightweight Synthesis + Cross-Band Detail Prior & 2-Level Inverse DWT
         r_hat_unscaled = r_hat_scaled * g_dec
         b_hat = b_pred + self.decoder(r_hat_unscaled)
+        d_base_pred = self.detail_predictor(b_hat)  # [B, 3, H/2, W/2] -> (LH1_Y, HL1_Y, HH1_Y)
+        d_gt_luma = torch.cat([LH1[:, 0:1], HL1[:, 0:1], HH1[:, 0:1]], dim=1)
         LL2_h, LH2_h, HL2_h, HH2_h = b_hat.chunk(4, dim=1)
         LL1_h = self.dwt.inverse(LL2_h, LH2_h, HL2_h, HH2_h)
 
+        z_c = torch.zeros_like(LH1[:, 1:])
+        LH1_sfu = torch.cat([d_base_pred[:, 0:1], z_c], dim=1)
+        HL1_sfu = torch.cat([d_base_pred[:, 1:2], z_c], dim=1)
+        HH1_sfu = torch.cat([d_base_pred[:, 2:3], z_c], dim=1)
+        ycbcr_sfu = self.dwt.inverse(LL1_h, LH1_sfu, HL1_sfu, HH1_sfu)
+        rgb_sfu_hat = torch.clamp(ycbcr_to_rgb(unpad_frame(ycbcr_sfu, orig_hw)), 0.0, 1.0)
+
         if detail_step is not None and detail_step > 0.0:
-            qLH1, qHL1, qHH1 = quantize_detail_subbands(LH1, HL1, HH1, detail_step, luma_only_420=True)
-            LH1_h, HL1_h, HH1_h = dequantize_detail_subbands(qLH1, qHL1, qHH1, detail_step)
+            res_luma = d_gt_luma - d_base_pred
+            qLH1, qHL1, qHH1 = quantize_detail_subbands(
+                res_luma[:, 0:1], res_luma[:, 1:2], res_luma[:, 2:3], detail_step, luma_only_420=True
+            )
+            LH1_r, HL1_r, HH1_r = dequantize_detail_subbands(qLH1, qHL1, qHH1, detail_step)
+            LH1_h = LH1_sfu + LH1_r
+            HL1_h = HL1_sfu + HL1_r
+            HH1_h = HH1_sfu + HH1_r
         else:
             # During base training, pass detached luma GT detail (4:2:0) for exact biorthogonal full-res RGB gradients
             if self.training:
-                z_c = torch.zeros_like(LH1[:, 1:])
                 LH1_h = torch.cat([LH1[:, 0:1].detach(), z_c], dim=1)
                 HL1_h = torch.cat([HL1[:, 0:1].detach(), z_c], dim=1)
                 HH1_h = torch.cat([HH1[:, 0:1].detach(), z_c], dim=1)
             else:
-                LH1_h = torch.zeros_like(LH1)
-                HL1_h = torch.zeros_like(HL1)
-                HH1_h = torch.zeros_like(HH1)
+                LH1_h, HL1_h, HH1_h = LH1_sfu, HL1_sfu, HH1_sfu
 
         ycbcr_hat = self.dwt.inverse(LL1_h, LH1_h, HL1_h, HH1_h)
         rgb_hat = torch.clamp(ycbcr_to_rgb(unpad_frame(ycbcr_hat, orig_hw)), 0.0, 1.0)
@@ -1103,6 +1240,9 @@ class ResoaV1Codec(nn.Module):
 
         return {
             "rgb_hat": rgb_hat,
+            "rgb_sfu_hat": rgb_sfu_hat,
+            "d_base_pred": d_base_pred,
+            "d_gt_luma": d_gt_luma,
             "b_hat": b_hat,
             "b_gt": b_t,
             "ll1_hat": LL1_h,

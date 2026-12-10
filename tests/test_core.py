@@ -10,6 +10,7 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
 from rv1_core import (
+    CrossBandDetailPredictor,
     LiftingDWT2D,
     LightweightSynthesisDecoder,
     ResoaV1Codec,
@@ -19,6 +20,7 @@ from rv1_core import (
     encrypt_hyperprior_symbols,
     get_gop_reference,
     pad_to_multiple,
+    rdoq_gaussian_quantize,
     rgb_to_ycbcr,
     unpad_frame,
     xor_sign_dc_residuals,
@@ -157,6 +159,27 @@ class TestRV1Core(unittest.TestCase):
         self.assertEqual(tuple(out1["rgb_hat"].shape), (1, 3, 128, 128))
         self.assertGreater(out0["bpp"].item(), 0.0)
         self.assertGreater(out1["bpp_m"].item(), 0.0)
+        self.assertEqual(tuple(out0["rgb_sfu_hat"].shape), (1, 3, 128, 128))
+        self.assertEqual(tuple(out0["d_base_pred"].shape), (1, 3, 64, 64))
+
+    def test_v15_cross_band_detail_predictor_and_rdoq(self):
+        det_pred = CrossBandDetailPredictor(base_ch=12, feat_ch=24, det_ch=3)
+        n_det = sum(p.numel() for p in det_pred.parameters())
+        self.assertEqual(n_det, 1_428)
+        self.assertLess(71_824 + n_det, 150_000)
+
+        b_hat = torch.randn(1, 12, 16, 16)
+        d_pred = det_pred(b_hat)
+        self.assertEqual(tuple(d_pred.shape), (1, 3, 32, 32))
+
+        # RDOQ must snap low-sigma borderline 0.52 -> 0 at low q while preserving strong 2.4 -> 2
+        delta = torch.tensor([0.52, -0.52, 2.40, -2.40])
+        sigma = torch.tensor([0.18, 0.18, 0.80, 0.80])
+        q_out = rdoq_gaussian_quantize(delta, sigma, None, q_level=0.0)
+        self.assertEqual(int(q_out[0].item()), 0)
+        self.assertEqual(int(q_out[1].item()), 0)
+        self.assertEqual(int(q_out[2].item()), 2)
+        self.assertEqual(int(q_out[3].item()), -2)
 
 
 if __name__ == "__main__":

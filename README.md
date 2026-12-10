@@ -6,13 +6,13 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24963985.svg)](https://doi.org/10.5281/zenodo.24963985)
 [![WebGPU Demo](https://img.shields.io/badge/Live%20Demo-WebGPU%20.rv1%20Player-00b894.svg)](https://resoajoe.github.io/rv1/)
 
-Resoa-V1 (**RV1 v1.4**) is an open-source, clean-room wavelet-conditioned, **unified continuous variable-rate** neural video codec designed to avoid contested block-hybrid codec primitives (QTBT block splits, DCT/DST, sub-pixel FIR interpolation filters, loop filters, CABAC) while integrating **16.0× lower neural decoder GPU memory**, **real-time 4K end-to-end decoding (`28.61 ms` / `35.0 fps` P-frame; `27.19 ms` / `36.8 fps` I-frame w/ full PQC+STC; `12.00 ms` / `83.3 fps` 1080p P-frame on Apple M3 Max)**, a **standalone browser WebGPU `.rv1` player (`docs/index.html`)**, **zero-transcode SFU spatial layer dropping**, **native NIST FIPS-203/204 post-quantum security (`0.000 bits/symbol` theoretical Shannon overhead; `+0.010%` / `+1 B` measured rANS flush variance)**, and **motion- & quality-bound Wet-Paper Syndrome-Trellis cryptographic provenance** into a single binary `.rv1` bitstream.
+Resoa-V1 (**RV1 v1.5**) is an open-source, clean-room wavelet-conditioned, **unified continuous variable-rate** neural video codec designed to avoid contested block-hybrid codec primitives (QTBT block splits, DCT/DST, sub-pixel FIR interpolation filters, loop filters, CABAC) while integrating **16.0× lower neural decoder GPU memory**, **real-time 4K end-to-end decoding (`32.27 ms` / `31.0 fps` P-frame w/ live Merkle STC; `31.42 ms` / `31.8 fps` I-frame w/ full PQC+ML-DSA-65 STC; `13.49–13.85 ms` / `72.2–74.1 fps` 1080p on Apple M3 Max)**, a **multi-frame browser WebGPU `.rv1` video player (`docs/index.html`)**, a **seekable `RV1V` stream container & standalone CLI (`python/rv1_cli.py`)**, **zero-transcode SFU spatial layer dropping enhanced by a `1,428`-parameter `CrossBandDetailPredictor`**, **native NIST FIPS-203/204 post-quantum security (`0.000 bits/symbol` theoretical Shannon overhead; `-0.009%` / `-1 B` measured rANS flush variance)**, and **full-GOP per-frame Wet-Paper Syndrome-Trellis cryptographic provenance (`3,309`-B `ML-DSA-65` keyframes + `32`-B `SHAKE-256` Causal-DAG Merkle P-frames)** into a single binary `.rv1` stream.
 
 ---
 
-## Self-Review Benchmark vs. Leading Codecs (v1.4 — Where RV1 Is Strong vs. Weak Today)
+## Self-Review Benchmark vs. Leading Codecs (v1.5 — Where RV1 Is Strong vs. Weak Today)
 
-> **Methodology & Self-Review Disclosure:** All five codecs marked **Measured** were run head-to-head on the exact same strictly held-out real Xiph/SVT camera sequences (`in_to_tree_1080p`, `pedestrian_area_1080p`, 16 frames @ `1024×576`, GOP 32) on a single Apple M3 Max (OpenSSL 3.6.3, FFmpeg + `libvmaf`). All four RV1 rate points are decoded by **one single unified variable-rate checkpoint** (`checkpoints/rv1_v14_unified.pt`). Literature baselines (`VVenC`, `DCVC-DC`) are explicitly marked **Cited Reference** and are *not* mixed with local measurements.
+> **Methodology & Self-Review Disclosure:** All five codecs marked **Measured** were run head-to-head on the exact same strictly held-out real Xiph/SVT camera sequences (`in_to_tree_1080p`, `pedestrian_area_1080p`, 16 frames @ `1024×576`, GOP 32) on a single Apple M3 Max (OpenSSL 3.6.3, FFmpeg + `libvmaf`). All four RV1 rate points are decoded by **one single unified variable-rate checkpoint** (`checkpoints/rv1_v15_unified.pt`) with live per-frame Merkle + `ML-DSA-65` STC verification (`32/32` frames verified at every rate point). Literature baselines (`VVenC`, `DCVC-DC`) are explicitly marked **Cited Reference** and are *not* mixed with local measurements.
 
 ### A. Measured 5-Codec Real-Video Comparison (Held-Out Xiph Footage, `results.json`)
 
@@ -22,41 +22,41 @@ Resoa-V1 (**RV1 v1.4**) is an open-source, clean-room wavelet-conditioned, **uni
 | **VP9** (`libvpx-vp9`, `cpu-used 4`) | Measured | `0.0521 – 0.2943` | `33.59 – 37.05` | `0.9694 – 0.9848` | `88.8 – 97.9` | `+26.0%` |
 | **x265 / HEVC** (`medium`, 10-bit) | Measured | `0.0194 – 0.1259` | `30.39 – 35.45` | `0.9412 – 0.9809` | `65.8 – 96.5` | `+34.9%` |
 | **x264 / H.264** (`medium`) | Measured | `0.0225 – 0.1293` | `29.88 – 35.41` | `0.9340 – 0.9800` | `58.4 – 95.8` | `+49.0%` |
-| **Resoa-V1 v1.4** (1 unified model + PQC + STC) | Measured | `0.1348 – 0.5386` | `30.36 – 32.91` | `0.9419 – 0.9738` | `63.2 – 85.4` | **`3.60×–3.82×`** BPP vs. AV1 (`+1,196%` MS-SSIM BD-Rate; PSNR `0.43 dB` below AV1 `crf=48`) |
+| **Resoa-V1 v1.5** (1 unified model + PQC + full-GOP Merkle STC) | Measured | `0.1137 – 0.4309` | `30.65 – 33.76` | `0.9459 – 0.9769` | `67.0 – 92.2` | **`3.04×–3.05×`** BPP vs. AV1 (`+710.6%` MS-SSIM / `+874.0%` PSNR BD-Rate) |
 
 ### B. Architectural Capability Matrix (Strengths & Weaknesses vs. Leading Standards & Neural Codecs)
 
-| Capability | H.264 / x264 | HEVC / x265 | AV1 / SVT-AV1 | VVC / VVenC *(cited)* | DCVC-DC *(cited)* | **Resoa-V1 v1.4 (Ours)** |
+| Capability | H.264 / x264 | HEVC / x265 | AV1 / SVT-AV1 | VVC / VVenC *(cited)* | DCVC-DC *(cited)* | **Resoa-V1 v1.5 (Ours)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Rate-Distortion Efficiency Today** | Mature | Strong | Very Strong | Best-in-class | Competitive w/ VVC | **Major jump (`30.36–32.91 dB` PSNR, `63.2–85.4 VMAF`, `3.60×–3.82×` AV1 BPP from 1 unified model)**; still trails mature hybrids (20.1-min single-GPU train on 6 clips) |
+| **Rate-Distortion Efficiency Today** | Mature | Strong | Very Strong | Best-in-class | Competitive w/ VVC | **Major R-D leap (`30.65–33.76 dB` PSNR, `67.0–92.2 VMAF`, `3.04×–3.05×` AV1 BPP from 1 unified model)**; surpasses AV1 `crf=48` & VP9 `crf=45` quality at high rate, though still trails hybrids in BD-Rate (15.9-min single-GPU train on 12 clips) |
 | **Avoids Block/DCT/CABAC Patents** | No | No | Partial (pool friction) | No | Partial (neural) | **Strong** (0 blocks, 0 DCT, 0 CABAC; Apache-2.0 + Patent Covenant)* |
 | **4K/8K Neural Decoder Peak VRAM** | N/A (ASIC) | N/A (ASIC) | N/A (ASIC) | N/A | Multi-GB pixel-space | **Strong** — Empirically measured **16.0× lower** (`69.73 MB` @ 4K, `278.91 MB` @ 8K vs. `1,115.6 MB` / `4,462.5 MB` actual pixel-NN) |
-| **Real-Time 4K E2E & Browser WebGPU** | ASIC 60+ fps | ASIC 60+ fps | ASIC 60+ fps | Slow SW | High-end GPU | **Strong (`35.0 fps` @ 4K, `83.3 fps` @ 1080p + Live Browser WebGPU)** — **`28.61 ms` (`35.0 fps`)** @ 4K P-frame; **`27.19 ms` (`36.8 fps`)** @ 4K I-frame w/ `ML-KEM-768` + `ML-DSA-65` STC; **`17.6 ms`** browser WebGPU synthesis+iDWT |
-| **Zero-Transcode SFU Layer Drop** | External SVC | SHVC only | Limited SVC | SHVC only | No | **Strong** — Instant `17.7%–33.5%` byte drop (`-0.33` to `-1.35 dB` full-res upscaled; `31.02–32.56 dB` half-res PSNR) |
-| **Native Post-Quantum Encryption** | External only | External only | External only | External only | No | **Strong** — Real OpenSSL 3.6.3 `ML-KEM-768` (`0.028 ms` encaps / `0.084 ms` decaps) + `SHAKE-256` Fisher-Yates bijection & 96-ch sign masking (`0.000 bits/sym` Shannon overhead; `+0.010%` / `+1 B` flush variance: `10,087 B` vs. `10,088 B`) |
-| **In-Bitstream Frame Provenance** | No | No | No | No | No | **Strong** — Motion- & quality-bound `ML-DSA-65` (`3,309 B`, `0.589 ms` sign / `0.089 ms` verify) via C++17 `4:2:0` luma Wet-Paper Viterbi STC (`0.0%` BER, `3.14 bits/flip`, **`0.105 dB`** ΔPSNR = **`1.66×`** lower than naive LSB and `2.0×` lower than v1.3; `1.53 ms` extract+verify at 4K) |
+| **Real-Time 4K E2E & Multi-Frame WebGPU** | ASIC 60+ fps | ASIC 60+ fps | ASIC 60+ fps | Slow SW | High-end GPU | **Strong (`31.0–31.8 fps` @ 4K, `72.2–74.1 fps` @ 1080p + Multi-Frame Browser WebGPU)** — **`32.27 ms` (`31.0 fps`)** @ 4K P-frame w/ Merkle STC; **`31.42 ms` (`31.8 fps`)** @ 4K I-frame w/ `ML-KEM-768` + `ML-DSA-65`; **`23.8 ms`** WGSL synthesis+prior+iDWT |
+| **Zero-Transcode SFU Layer Drop** | External SVC | SHVC only | Limited SVC | SHVC only | No | **Strong** — Instant Segment-3 / container strip (`7.5%–19.4%` byte drop) + `1,428`-param `CrossBandDetailPredictor` (`30.70–32.83 dB` full-res upscaled; `31.20–32.87 dB` half-res PSNR) |
+| **Native Post-Quantum Encryption** | External only | External only | External only | External only | No | **Strong** — Real OpenSSL 3.6.3 `ML-KEM-768` (`0.030 ms` encaps / `0.086 ms` decaps) + `SHAKE-256` Fisher-Yates bijection & 96-ch sign masking (`0.000 bits/sym` Shannon overhead; `-0.009%` / `-1 B` flush variance: `11,214 B` vs. `11,213 B`) |
+| **Full-GOP In-Bitstream Frame Provenance** | No | No | No | No | No | **Strong** — Keyframe `ML-DSA-65` (`3,309 B`, `0.542 ms` sign / `0.089 ms` verify, `0.105 dB` ΔPSNR) + **every P-frame `32`-B `SHAKE-256` Causal-DAG Merkle tag** (`3.18 bits/flip`, **`0.0012 dB`** ΔPSNR, `0.0%` BER, `32/32` frames verified) |
 
 *\*Design intent; not a formal legal freedom-to-operate opinion.*
 
-### What Changed in v1.4 (v1.3 → v1.4 Empirical Deltas)
-- **Unified Variable-Rate + 3-Wavefront `SC-ChARM` R-D Leap (`+1.38` to `+1.98 dB` PSNR, `+9.8` to `+18.9` VMAF, `-21.1%` High-Rate BPP):**
-  - Held-out Xiph quality jumped from `28.38–31.53 dB` (`44.3–75.6 VMAF`, `0.9156–0.9658 MS-SSIM`) → **`30.36–32.91 dB` (`63.2–85.4 VMAF`, `0.9419–0.9738 MS-SSIM`)** while reducing BPP from `0.1446–0.6824` (`3.87×–4.84×` SVT-AV1) → **`0.1348–0.5386` (`3.60×–3.82×` SVT-AV1)**, now overlapping `x265`/`x264` in PSNR and reaching SVT-AV1's MS-SSIM envelope (`0.9738` vs. `0.9726`).
-  - Powered by **one single unified variable-rate model** (64 continuous quality levels `q ∈ [0.0, 3.0]` packed into `FrameTypeAndQ` bits `[7:2]` with `0` extra header bytes + hierarchical 4-hop GOP leaf QP allocation), a `96`-channel `[96, H/16, W/16]` bottleneck with **`71,824`-parameter (`143.6 KB` FP16)** synthesis decoder, **3-Wavefront Dual-Slice Spatial-Channel Context (`SC-ChARM`)** + centered hyperprior + temporal entropy context (`temp_ent_ctx`), 2-scale coarse-to-fine `LL1` motion + conditional `[B_t - B_pred, B_t*(1-alpha), B_pred]` coding, and **`4:2:0` luma Level-1 detail + C++17 `8×8` zero-tile 4-context sign-symmetric 14-bit rANS (`0xD2`)**.
-- **Standalone Interactive Browser WebGPU `.rv1` Player (`docs/index.html`):**
-  - Zero-server browser `.rv1` decoder (`runtime/webgpu/rv1_bitstream_web.js` + `rv1_player.js` + `rv1_decode.wgsl`) executing 22 fused WGSL compute dispatches (`17.6 ms` synthesis + 2-level 5/3 iDWT on Apple Metal-3, `31.17 dB` browser PSNR matching Python/C++ to `0.00196` max RGB diff) with live toggles for **Authorized `ML-DSA-65` STC Verification**, **Zero-Transcode SFU Segment-3 Drop**, **Wrong-Key Format-Compliant Scramble (`0` errors)**, and **1-Byte Bitstream Tamper Detection**.
-- **Preserved Real-Time 4K Decode (`35.0–36.8 fps` @ 4K, `83.3 fps` @ 1080p) & `16.0×` VRAM Savings:**
-  - Eval-time `SC-ChARM` kernel fusion and deferred `H/2` warp pipelining deliver **`28.61 ms` (`35.0 fps`)** 4K P-frame and **`27.19 ms` (`36.8 fps`)** 4K keyframe decode (`12.00 ms` / `83.3 fps` 1080p P-frame) while cutting 4K `ML-DSA-65` STC extract+verify to `1.53 ms` and halving 1080p STC distortion (`0.214 dB` → `0.105 dB`).
-- **Remaining Honest Weakness:** RV1 v1.4 still requires `3.60×–3.82×` higher BPP than SVT-AV1 (`+1,196%` MS-SSIM BD-Rate) because it was trained for 20.1 minutes on 6 clips with a `71.8k`-parameter decoder. Reaching AV1/DCVC-class BD-Rate requires multi-GPU training on large-scale corpora (Vimeo-90K, BVI-DVC, UVG 4K) and multi-frame temporal feature buffers.
+### What Changed in v1.5 (v1.4 → v1.5 Empirical Deltas)
+- **Encoder-Only Bayesian RDOQ + `CrossBandDetailPredictor` + `H/4` Warp Deblur Refiner (`-15.7%` to `-22.2%` BPP, `+3.7` to `+6.8` VMAF, `-485` pts MS-SSIM BD-Rate):**
+  - Cut held-out Xiph BPP from `0.1348–0.5386` (`3.60×–3.82×` SVT-AV1) → **`0.1137–0.4309` (`3.04×–3.05×` SVT-AV1)** while simultaneously lifting PSNR from `30.36–32.91 dB` → **`30.65–33.76 dB`** and VMAF from `63.2–85.4` → **`67.0–92.2`** (cutting MS-SSIM BD-Rate from `+1,196%` → **`+710.6%`** and entering SVT-AV1/VP9's PSNR envelope for the first time at `33.76 dB`).
+  - Added closed-form 16-bit-floor Bayesian RDOQ across `SC-ChARM` wavefronts, motion `v`, and hyperprior `z`, vectorized `8×8` zero-tile RDO pruning on `0xD2` detail subbands, a **`1,428`-parameter `CrossBandDetailPredictor`** (`73,252` total synthesis+prior params = `146.5 KB` FP16, lifting SFU full-res PSNR by `+0.67` to `+1.27 dB`), an `H/4` wavelet `warp_refine` residual block (`1.95×–2.42×` I/P size ratio), and an expanded **12-sequence Xiph 1080p training corpus**.
+- **Full-GOP Per-Frame Causal-DAG Merkle Wet-Paper STC Provenance (`32/32` Frames Verified):**
+  - Extended tamper-evident provenance from keyframes alone to **100% of GOP frames**: every P-frame embeds a `32`-byte (`256`-bit) `SHAKE-256` Merkle authenticator (`RV1_MERKLE_DAG_V1_5|`, chained to both the `ML-DSA-65`-signed GOP anchor digest and its causal reference digest) via Wet-Paper Viterbi STC (`h=7`) at `3.18 bits/flip` and **`0.0012 dB`** ΔPSNR (`0.37–0.70 ms` async verify).
+- **Seekable Multi-Frame `RV1V` Stream Container, Standalone CLI (`python/rv1_cli.py`) & Multi-Frame WebGPU Video Player (`docs/index.html`):**
+  - Added `O(1)`-indexed `RV1V` stream muxing (`keygen`, `encode`, `decode`, `inspect`, `sfu-strip`) and upgraded the browser WebGPU player to decode and play multi-frame `.rv1` GOP streams (`P-frame` motion + `warp_refine` + WGSL `CrossBandDetailPredictor` + live mid-GOP P-frame Merkle tamper detection).
+- **Remaining Honest Weakness:** RV1 v1.5 still requires `3.04×–3.05×` higher BPP than SVT-AV1 (`+710.6%` MS-SSIM / `+874.0%` PSNR BD-Rate) under a 15.9-minute single-GPU training run on 12 sequences with a `73.3k`-parameter client synthesis stack. Reaching AV1/DCVC-class BD-Rate requires multi-GPU training on large-scale corpora (Vimeo-90K, BVI-DVC, UVG 4K) and multi-frame temporal feature propagation.
 
 ---
 
 ## Preprint, Interactive WebGPU Demo & Verified Artifacts
 
-- **Live Browser WebGPU `.rv1` Player (GitHub Pages):** https://resoajoe.github.io/rv1/ ([docs/index.html](docs/index.html), or locally via `python3 -m http.server 8000` → `http://localhost:8000/docs/`)
+- **Live Multi-Frame Browser WebGPU `.rv1` Video Player (GitHub Pages):** https://resoajoe.github.io/rv1/ ([docs/index.html](docs/index.html), or locally via `python3 -m http.server 8000` → `http://localhost:8000/docs/`)
 - **Typeset Preprint PDF:** [paper/RV1_Paper_Preprint.pdf](paper/RV1_Paper_Preprint.pdf)
 - **LaTeX Source (IEEE DCC / arXiv):** [paper/rv1_dcc2027.tex](paper/rv1_dcc2027.tex)
 - **arXiv Upload Bundle & Metadata:** [paper/rv1_arxiv_submission.tar.gz](paper/rv1_arxiv_submission.tar.gz) · [paper/arxiv_metadata.txt](paper/arxiv_metadata.txt)
-- **Formal Bitstream & Math Spec:** [SPEC.md](SPEC.md)
+- **Formal Bitstream & Container Spec:** [SPEC.md](SPEC.md)
 - **Measured Empirical Results:** [paper/benchmarks/results.json](paper/benchmarks/results.json) · [checkpoints/train_summary.json](checkpoints/train_summary.json)
 
 ---
@@ -73,22 +73,21 @@ clang++ -O3 -std=c++17 -pthread -shared -fPIC \
   -o runtime/cpp/librv1_native.dylib
 ```
 
-### 2. Run Verification Suite (Python/C++ Core + Node/WebGPU Cross-Language Parity)
+### 2. Encode, Inspect, Strip (SFU) & Decode Multi-Frame `.rv1` Video Streams via CLI
 ```bash
-python3 tests/test_core.py
-python3 tests/test_native_and_bitstream.py
-python3 tests/test_webgpu_js_parity.py
+python3 python/rv1_cli.py keygen --out-dir keys/
+python3 python/rv1_cli.py encode -i data/test_video/in_to_tree_1080p.mkv -o clip.rv1 --max-frames 16 -q 2.2 \
+  --kem-pk keys/mlkem768.pk --dsa-sk keys/mldsa65.sk --dsa-pk keys/mldsa65.pk
+python3 python/rv1_cli.py inspect clip.rv1
+python3 python/rv1_cli.py sfu-strip -i clip.rv1 -o clip_sfu.rv1
+python3 python/rv1_cli.py decode -i clip.rv1 -o recon.mp4 --kem-sk keys/mlkem768.sk --require-verified
 ```
 
-### 3. Train Unified Variable-Rate Model, Build WebGPU Demo & Reproduce All 5-Codec Benchmarks
+### 3. Run Verification Suite, Train Unified v1.5 Model & Reproduce All 5-Codec Benchmarks
 ```bash
-# Train 1 unified variable-rate v1.4 checkpoint across q in [0.0, 3.0] + export FP16 WebGPU weights
+python3 -m unittest discover -s tests -p "test_*.py" -v
 python3 python/rv1_train.py --video-dir data/train_video --out-dir checkpoints --device mps
-
-# Generate standalone browser WebGPU demo bundle in docs/
 python3 python/generate_webgpu_demo.py
-
-# Run empirical benchmarks (RV1 v1.4 vs SVT-AV1, x265, VP9, x264 + MPS peak VRAM + full E2E .rv1 decode timing)
 python3 paper/benchmarks/run_all.py --test-video-dir data/test_video --device mps
 python3 paper/benchmarks/benchmark_extra_codecs.py
 python3 paper/benchmarks/make_figures.py
@@ -104,7 +103,7 @@ python3 paper/benchmarks/make_figures.py
   title     = {Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming},
   year      = {2026},
   publisher = {Zenodo},
-  version   = {v1.4.0},
+  version   = {v1.5.0},
   doi       = {10.5281/zenodo.24963985},
   url       = {https://doi.org/10.5281/zenodo.24963985}
 }

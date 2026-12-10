@@ -177,7 +177,7 @@ class ExternalVideoDataset(Dataset):
             cap = cv2.VideoCapture(path)
             frames_full = []
             frames_mid = []
-            while len(frames_full) < 110:
+            while len(frames_full) < 160:
                 ok, bgr = cap.read()
                 if not ok:
                     break
@@ -199,8 +199,8 @@ class ExternalVideoDataset(Dataset):
     def __getitem__(self, idx: int) -> torch.Tensor:
         vid = self.videos[idx % len(self.videos)]
         T, H, W, _ = vid.shape
-        # Sample temporal stride dt in {1, 1, 2, 3} to train hierarchical GOP motion jumps
-        dt_choices = [1, 1, 2, 3]
+        # Sample temporal stride dt in {1, 1, 2, 4} matching hierarchical 32-frame GOP hops
+        dt_choices = [1, 1, 2, 4]
         dt = dt_choices[int(np.random.randint(0, len(dt_choices)))]
         span = (self.clip_len - 1) * dt + 1
         if span > T:

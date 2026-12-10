@@ -7,6 +7,7 @@ build/
 .pytest_cache/
 *.rv1
 !docs/assets/demo_frame.rv1
+!docs/assets/demo_clip.rv1
 *.yuv
 *.mp4
 *.mkv
