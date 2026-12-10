@@ -1,0 +1,236 @@
+{
+  "format": "rv1_webgpu_weights_v1",
+  "dtype": "float16",
+  "totalParameters": 71824,
+  "totalBytes": 143648,
+  "tensors": [
+    {
+      "name": "in_proj.weight",
+      "shape": [
+        96,
+        96,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 0,
+      "byteLength": 18432
+    },
+    {
+      "name": "in_proj.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 18432,
+      "byteLength": 192
+    },
+    {
+      "name": "res1a.dw.weight",
+      "shape": [
+        96,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 18624,
+      "byteLength": 1728
+    },
+    {
+      "name": "res1a.pw.weight",
+      "shape": [
+        96,
+        96,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 20352,
+      "byteLength": 18432
+    },
+    {
+      "name": "res1a.pw.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 38784,
+      "byteLength": 192
+    },
+    {
+      "name": "res1b.dw.weight",
+      "shape": [
+        96,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 38976,
+      "byteLength": 1728
+    },
+    {
+      "name": "res1b.pw.weight",
+      "shape": [
+        96,
+        96,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 40704,
+      "byteLength": 18432
+    },
+    {
+      "name": "res1b.pw.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 59136,
+      "byteLength": 192
+    },
+    {
+      "name": "up1.weight",
+      "shape": [
+        256,
+        96,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 59328,
+      "byteLength": 49152
+    },
+    {
+      "name": "up1.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "float16",
+      "byteOffset": 108480,
+      "byteLength": 512
+    },
+    {
+      "name": "res2a.dw.weight",
+      "shape": [
+        64,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 108992,
+      "byteLength": 1152
+    },
+    {
+      "name": "res2a.pw.weight",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 110144,
+      "byteLength": 8192
+    },
+    {
+      "name": "res2a.pw.bias",
+      "shape": [
+        64
+      ],
+      "dtype": "float16",
+      "byteOffset": 118336,
+      "byteLength": 128
+    },
+    {
+      "name": "res2b.dw.weight",
+      "shape": [
+        64,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 118464,
+      "byteLength": 1152
+    },
+    {
+      "name": "res2b.pw.weight",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 119616,
+      "byteLength": 8192
+    },
+    {
+      "name": "res2b.pw.bias",
+      "shape": [
+        64
+      ],
+      "dtype": "float16",
+      "byteOffset": 127808,
+      "byteLength": 128
+    },
+    {
+      "name": "res2c.dw.weight",
+      "shape": [
+        64,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 127936,
+      "byteLength": 1152
+    },
+    {
+      "name": "res2c.pw.weight",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 129088,
+      "byteLength": 8192
+    },
+    {
+      "name": "res2c.pw.bias",
+      "shape": [
+        64
+      ],
+      "dtype": "float16",
+      "byteOffset": 137280,
+      "byteLength": 128
+    },
+    {
+      "name": "up2.weight",
+      "shape": [
+        48,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 137408,
+      "byteLength": 6144
+    },
+    {
+      "name": "up2.bias",
+      "shape": [
+        48
+      ],
+      "dtype": "float16",
+      "byteOffset": 143552,
+      "byteLength": 96
+    }
+  ]
+}

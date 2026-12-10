@@ -61,12 +61,13 @@ class TestRV1Core(unittest.TestCase):
         self.assertEqual((x_int - x_int_rec).abs().max().item(), 0)
 
     def test_lightweight_decoder_param_budget(self):
-        dec = LightweightSynthesisDecoder(latent_ch=64, out_ch=12)
+        dec = LightweightSynthesisDecoder(latent_ch=96, out_ch=12)
         n_params = sum(p.numel() for p in dec.parameters())
         print(f"[INFO] LightweightSynthesisDecoder parameters: {n_params:,}")
+        self.assertEqual(n_params, 71_824)
         self.assertLess(n_params, 150_000)
 
-        y = torch.randn(1, 64, 4, 4)
+        y = torch.randn(1, 96, 4, 4)
         b_hat = dec(y)
         self.assertEqual(tuple(b_hat.shape), (1, 12, 16, 16))
 

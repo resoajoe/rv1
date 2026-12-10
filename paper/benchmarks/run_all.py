@@ -1,5 +1,5 @@
 """
-Resoa-V1 (RV1) v1.3 Empirical Benchmark & Ablation Suite.
+Resoa-V1 (RV1) v1.4 Empirical Benchmark & Ablation Suite.
 
 Addresses every methodological critique of v1.0:
   1. Real Camera Video Evaluation: Evaluates on held-out Xiph/SVT 1080p camera sequences
@@ -47,7 +47,9 @@ from rv1_core import (
     LiftingDWT2D,
     ResoaV1Codec,
     dequantize_detail_subbands,
+    get_gop_frame_qp,
     get_gop_reference,
+    is_gop_reference_frame,
     pad_to_multiple,
     quantize_detail_subbands,
     rgb_to_ycbcr,
@@ -76,11 +78,11 @@ from rv1_stc import (
 class PixelSpaceSynthesisDecoder(nn.Module):
     """
     Actual runnable pixel-space neural synthesis baseline (matched 2-stage DepthwiseResBlock
-    and PixelShuffle widths to RV1 v1.3 LightweightSynthesisDecoder, mapping [B, 64, H/4, W/4] -> [B, 3, H, W]
+    and PixelShuffle widths to RV1 v1.4 LightweightSynthesisDecoder, mapping [B, 96, H/4, W/4] -> [B, 3, H, W]
     directly in pixel space instead of H/4 x W/4 wavelet base space).
     """
 
-    def __init__(self, latent_ch: int = 64, out_ch: int = 3):
+    def __init__(self, latent_ch: int = 96, out_ch: int = 3):
         super().__init__()
         self.in_proj = nn.Conv2d(latent_ch, 96, 1)
         self.in_act = nn.GELU()
@@ -219,7 +221,7 @@ def compute_ffmpeg_vmaf(ref_rgb_path: str, dist_rgb_path: str, width: int, heigh
 # EXPERIMENT 1: REAL CAMERA VIDEO R-D (RV1 v1.1 vs SVT-AV1 vs x265)
 # =====================================================================
 def run_rd_benchmark(ckpt_dir: str, test_video_dir: str, device: torch.device, fig_dir: str) -> Dict[str, Any]:
-    print("\n=== Experiment 1: Real Held-Out Xiph Camera Video R-D (RV1 v1.3 vs. SVT-AV1 vs. x265) ===")
+    print("\n=== Experiment 1: Real Held-Out Xiph Camera Video R-D (RV1 v1.4 vs. SVT-AV1 vs. x265) ===")
     H, W, T = 576, 1024, 16
     video_files = sorted(glob.glob(os.path.join(test_video_dir, "*.mkv")))
     if video_files:
@@ -254,6 +256,8 @@ def run_rd_benchmark(ckpt_dir: str, test_video_dir: str, device: torch.device, f
             ckpt = torch.load(os.path.join(ckpt_dir, f"rv1_{qname}.pt"), map_location="cpu", weights_only=True)
             codec = ResoaV1Codec()
             codec.load_state_dict(ckpt["model"])
+            q_base = float(ckpt.get("q_level", 2.0))
+            codec.default_q_level = q_base
             codec.to(device).eval()
             d_step = float(ckpt["detail_step"])
 
@@ -283,6 +287,8 @@ def run_rd_benchmark(ckpt_dir: str, test_video_dir: str, device: torch.device, f
 
                 for t in range(T):
                     ref_idx = get_gop_reference(t, gop_size=32)
+                    is_ref = is_gop_reference_frame(t, gop_size=32)
+                    q_eff, d_step_eff = get_gop_frame_qp(q_base, d_step, t, gop_size=32)
                     frame_t = torch.from_numpy(clip[t]).unsqueeze(0)
                     nal, y_hat_e, tel = encode_frame_to_nal(
                         codec,
@@ -293,19 +299,21 @@ def run_rd_benchmark(ckpt_dir: str, test_video_dir: str, device: torch.device, f
                         y_ref_hat=None if ref_idx is None else y_refs_enc[ref_idx],
                         q_detail_ref=None if ref_idx is None else qd_refs_enc[ref_idx],
                         ycbcr_ref_hat=None if ref_idx is None else yc_refs_enc[ref_idx],
-                        detail_step=d_step,
+                        detail_step=d_step_eff,
                         include_detail=True,
                         pqc_kem_pk=kem_pk if t == 0 else None,
                         session_master_secret=None if t == 0 else session_secret,
                         pqc_dsa_sk=dsa_sk if t == 0 else None,
                         gop_anchor_digest=None if t == 0 else anchor_dig_enc,
+                        q_level=q_eff,
                     )
                     if t == 0:
                         session_secret = tel["master_secret"]
                         anchor_dig_enc = tel["provenance_digest"]
-                    y_refs_enc[t] = y_hat_e
-                    qd_refs_enc[t] = tel["q_detail_hat"]
-                    yc_refs_enc[t] = tel["ycbcr_hat"]
+                    if is_ref:
+                        y_refs_enc[t] = y_hat_e
+                        qd_refs_enc[t] = tel["q_detail_hat"]
+                        yc_refs_enc[t] = tel["ycbcr_hat"]
                     total_bytes += len(nal)
 
                     dec = decode_nal_to_frame(
@@ -318,7 +326,8 @@ def run_rd_benchmark(ckpt_dir: str, test_video_dir: str, device: torch.device, f
                         session_master_secret=None if t == 0 else dec_secret,
                         pqc_dsa_pk=dsa_pk if t == 0 else None,
                         gop_anchor_digest=None if t == 0 else anchor_dig_dec,
-                        need_ycbcr_ref=True,
+                        need_ycbcr_ref=is_ref,
+                        need_ll1_ref=is_ref,
                     )
                     if t == 0:
                         dec_secret = dec["master_secret"]
@@ -326,9 +335,10 @@ def run_rd_benchmark(ckpt_dir: str, test_video_dir: str, device: torch.device, f
                         stc_total_count += 1
                         if dec["provenance_verified"]:
                             stc_verified_count += 1
-                    y_refs_dec[t] = dec["y_hat"]
-                    qd_refs_dec[t] = dec["q_detail_hat"]
-                    yc_refs_dec[t] = dec["ycbcr_hat"]
+                    if is_ref:
+                        y_refs_dec[t] = dec["y_hat"]
+                        qd_refs_dec[t] = dec["q_detail_hat"]
+                        yc_refs_dec[t] = dec["ycbcr_hat"]
                     rec_frames[t] = dec["rgb_hat"][0].cpu().numpy()
 
                     # Evaluate SFU zero-transcode layer drop across ALL T frames (not just frame 0!)
@@ -340,10 +350,12 @@ def run_rd_benchmark(ckpt_dir: str, test_video_dir: str, device: torch.device, f
                         y_ref_hat=None if ref_idx is None else y_refs_sfu[ref_idx],
                         pqc_kem_sk=kem_sk if t == 0 else None,
                         session_master_secret=None if t == 0 else sfu_secret,
+                        need_ll1_ref=is_ref,
                     )
                     if t == 0:
                         sfu_secret = dec_sfu["master_secret"]
-                    y_refs_sfu[t] = dec_sfu["y_hat"]
+                    if is_ref:
+                        y_refs_sfu[t] = dec_sfu["y_hat"]
                     sfu_fullres_frames[t] = dec_sfu["rgb_hat"][0].cpu().numpy()
                     gt_half = F.avg_pool2d(frame_t, 2, stride=2)[0].numpy()
                     clip_half_psnrs.append(compute_psnr(dec_sfu["half_res_rgb"][0].cpu().numpy(), gt_half))
@@ -372,6 +384,7 @@ def run_rd_benchmark(ckpt_dir: str, test_video_dir: str, device: torch.device, f
 
             pt_res = {
                 "point": qname,
+                "q_level": q_base,
                 "lambda": float(ckpt["lambda"]),
                 "detail_step": d_step,
                 "bpp": round(float(np.mean(bpps)), 5),
@@ -515,6 +528,8 @@ def run_empirical_vram_and_e2e_latency(ckpt_dir: str, test_video_dir: str, devic
     ckpt = torch.load(os.path.join(ckpt_dir, "rv1_q2_medhigh.pt"), map_location="cpu", weights_only=True)
     codec = ResoaV1Codec()
     codec.load_state_dict(ckpt["model"])
+    q_base = float(ckpt.get("q_level", 2.0))
+    codec.default_q_level = q_base
     codec.to(device).eval()
     d_step = float(ckpt["detail_step"])
     rv1_params = sum(p.numel() for p in codec.decoder.parameters())
@@ -636,11 +651,12 @@ def run_empirical_vram_and_e2e_latency(ckpt_dir: str, test_video_dir: str, devic
         # Encode & decode REAL binary .rv1 NALs with FP16 GPU weights (deterministic cross-stage entropy parity)
         codec_fp16 = ResoaV1Codec()
         codec_fp16.load_state_dict(ckpt["model"])
+        codec_fp16.default_q_level = q_base
         codec_fp16 = codec_fp16.to(device=device, dtype=torch.float16).eval()
 
         nal_i, y0_e, tel_i = encode_frame_to_nal(
             codec_fp16, f0, gop_id=1, frame_idx=0, detail_step=d_step, include_detail=True,
-            pqc_kem_pk=kem_pk, pqc_dsa_sk=dsa_sk,
+            pqc_kem_pk=kem_pk, pqc_dsa_sk=dsa_sk, q_level=q_base,
         )
         nal_p, y1_e, tel_p = encode_frame_to_nal(
             codec_fp16, f1, gop_id=1, frame_idx=1, ref_idx=0, y_ref_hat=y0_e,
@@ -648,6 +664,7 @@ def run_empirical_vram_and_e2e_latency(ckpt_dir: str, test_video_dir: str, devic
             detail_step=d_step, include_detail=True,
             session_master_secret=tel_i["master_secret"],
             gop_anchor_digest=tel_i["provenance_digest"],
+            q_level=q_base,
         )
 
         # Warmup ring buffers & MPS kernels (2 iterations)
@@ -669,6 +686,7 @@ def run_empirical_vram_and_e2e_latency(ckpt_dir: str, test_video_dir: str, devic
                 codec_fp16, nal_p, y_ref_hat=di["y_hat"], q_detail_ref=di["q_detail_hat"],
                 ycbcr_ref_hat=di["ycbcr_hat"], session_master_secret=di["master_secret"],
                 gop_anchor_digest=di["provenance_digest"],
+                need_ll1_ref=is_gop_reference_frame(1, gop_size=32),
             )
             p_timings.append(dp["timings_ms"])
         del codec_fp16
@@ -741,6 +759,7 @@ def run_pqc_overhead_benchmark(ckpt_dir: str, test_video_dir: str, device: torch
     ckpt = torch.load(os.path.join(ckpt_dir, "rv1_q2_medhigh.pt"), map_location="cpu", weights_only=True)
     codec = ResoaV1Codec()
     codec.load_state_dict(ckpt["model"])
+    codec.default_q_level = float(ckpt.get("q_level", 2.0))
     codec.to(device).eval()
 
     video_files = sorted(glob.glob(os.path.join(test_video_dir, "*.mkv")))
@@ -783,6 +802,7 @@ def run_security_audit(ckpt_dir: str, test_video_dir: str, device: torch.device)
     ckpt = torch.load(os.path.join(ckpt_dir, "rv1_q3_high.pt"), map_location="cpu", weights_only=True)
     codec = ResoaV1Codec()
     codec.load_state_dict(ckpt["model"])
+    codec.default_q_level = float(ckpt.get("q_level", 3.0))
     codec.to(device).eval()
 
     kem_pk, kem_sk = mlkem768_keygen()
@@ -859,15 +879,14 @@ def run_stc_ablation(test_video_dir: str) -> Dict[str, Any]:
             t_rgb = torch.from_numpy(frame_rgb).unsqueeze(0)
             ycbcr, orig_hw = pad_to_multiple(rgb_to_ycbcr(t_rgb), 128)
             LL1, LH1, HL1, HH1 = dwt(ycbcr)
-            qLH1, qHL1, qHH1 = quantize_detail_subbands(LH1, HL1, HH1, step)
+            qLH1, qHL1, qHH1 = quantize_detail_subbands(LH1, HL1, HH1, step, luma_only_420=True)
             LH1_c, HL1_c, HH1_c = dequantize_detail_subbands(qLH1, qHL1, qHH1, step)
             clean_rgb = torch.clamp(ycbcr_to_rgb(unpad_frame(dwt.inverse(LL1, LH1_c, HL1_c, HH1_c), orig_hw)), 0.0, 1.0)[0].numpy()
             clean_psnr = compute_psnr(frame_rgb, clean_rgb)
             if payload_bytes_len == 512:
                 clean_psnrs.append(clean_psnr)
 
-            c_vec_np = np.array([1.0, 2.0, 2.0], dtype=np.float32)[:, None, None]
-            lh1_f, hl1_f = LH1[0].numpy() / c_vec_np, HL1[0].numpy() / c_vec_np
+            lh1_f, hl1_f = LH1[0, 0:1].numpy(), HL1[0, 0:1].numpy()
             qlh1_np, qhl1_np = qLH1[0].to(torch.int32).numpy(), qHL1[0].to(torch.int32).numpy()
 
             qlh1_stc, qhl1_stc, stc_st = embed_wet_paper_stc_subbands(
@@ -926,7 +945,7 @@ def run_stc_ablation(test_video_dir: str) -> Dict[str, Any]:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run RV1 v1.3 empirical benchmark suite")
+    parser = argparse.ArgumentParser(description="Run RV1 v1.4 empirical benchmark suite")
     parser.add_argument("--ckpt-dir", type=str, default=os.path.join(ROOT_DIR, "checkpoints"))
     parser.add_argument("--test-video-dir", type=str, default=os.path.join(ROOT_DIR, "data", "test_video"))
     parser.add_argument("--out-json", type=str, default=os.path.join(ROOT_DIR, "paper", "benchmarks", "results.json"))
@@ -938,10 +957,10 @@ def main():
     os.makedirs(args.fig_dir, exist_ok=True)
 
     device = torch.device("mps" if (args.device == "auto" and torch.backends.mps.is_available()) else (args.device if args.device != "auto" else "cpu"))
-    print(f"[RV1 v1.3 Empirical Benchmarks] device={device}")
+    print(f"[RV1 v1.4 Empirical Benchmarks] device={device}")
 
     results = {
-        "version": "1.3-rd-60fps-crypto",
+        "version": "1.4-sccharm-webgpu-varrate",
         "exp1_rd_comparison": run_rd_benchmark(args.ckpt_dir, args.test_video_dir, device, args.fig_dir),
         "exp2_empirical_vram_and_latency": run_empirical_vram_and_e2e_latency(args.ckpt_dir, args.test_video_dir, device),
         "exp3_pqc_overhead": run_pqc_overhead_benchmark(args.ckpt_dir, args.test_video_dir, device),
@@ -951,7 +970,7 @@ def main():
 
     with open(args.out_json, "w") as f:
         json.dump(results, f, indent=2)
-    print(f"\n[RV1 v1.3 Benchmarks] Saved verified empirical results -> {args.out_json}")
+    print(f"\n[RV1 v1.4 Benchmarks] Saved verified empirical results -> {args.out_json}")
 
 
 if __name__ == "__main__":

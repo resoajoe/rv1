@@ -22,8 +22,10 @@ from rv1_native import (
     mlkem768_decaps,
     mlkem768_encaps,
     mlkem768_keygen,
+    rans_decode_detail_2d_mt,
     rans_decode_gaussian,
     rans_decode_sparse,
+    rans_encode_detail_2d_mt,
     rans_encode_gaussian,
     rans_encode_sparse,
 )
@@ -238,6 +240,44 @@ class TestNativeAndBitstream(unittest.TestCase):
         # Ensure earlier GOP references were never overwritten in place by subsequent decodes
         for t in range(8):
             np.testing.assert_array_equal(q_enc[t], q_dec[t])
+
+    def test_v14_unified_variable_rate_and_detail_2d_rans(self):
+        """Verify v1.4 8x8 zero-tile 4-context detail rANS and 64-level continuous variable-rate NALs."""
+        rng = np.random.default_rng(2026)
+        det = np.zeros((3, 128, 128), dtype=np.int32)
+        # Leave top half sparse/all-zero 8x8 tiles; populate textured patches + escape magnitudes > 63
+        patch_mask = rng.random((3, 64, 64)) < 0.22
+        det[:, 32:96, 32:96][patch_mask] = rng.integers(-18, 19, size=int(patch_mask.sum()), dtype=np.int32)
+        det[0, 40, 40] = 312
+        det[1, 41, 41] = -289
+        key = b"RV1_V14_DETAIL2D_KEY_32BYTES_XYZ"
+        enc_2d = rans_encode_detail_2d_mt(det, num_stripes=4, sign_key=key, frame_nonce=77)
+        rec_2d = rans_decode_detail_2d_mt(enc_2d, det.shape, sign_key=key, frame_nonce=77)
+        np.testing.assert_array_equal(det, rec_2d)
+
+        # Wrong key decodes cleanly with zero crash and scrambled signs
+        wrong_2d = rans_decode_detail_2d_mt(enc_2d, det.shape, sign_key=b"0" * 32, frame_nonce=77)
+        self.assertEqual(wrong_2d.shape, det.shape)
+        self.assertFalse(np.array_equal(det, wrong_2d))
+
+        # Continuous variable-rate roundtrip from a single unified codec instance
+        torch.manual_seed(14)
+        codec = ResoaV1Codec()
+        with torch.no_grad():
+            for m in codec.encoder.modules():
+                if isinstance(m, torch.nn.Conv2d):
+                    m.weight.mul_(2.2)
+        codec.eval()
+        frame = torch.rand(1, 3, 256, 256)
+        nal_lo, y_lo, _ = encode_frame_to_nal(codec, frame, detail_step=0.14, q_level=0.35)
+        nal_hi, y_hi, _ = encode_frame_to_nal(codec, frame, detail_step=0.05, q_level=2.75)
+        self.assertGreater(len(nal_hi), len(nal_lo))
+        dec_lo = decode_nal_to_frame(codec, nal_lo)
+        dec_hi = decode_nal_to_frame(codec, nal_hi)
+        self.assertAlmostEqual(dec_lo["q_level"], round(round(0.35 * 21.0) / 21.0, 4), places=3)
+        self.assertAlmostEqual(dec_hi["q_level"], round(round(2.75 * 21.0) / 21.0, 4), places=3)
+        self.assertLess((dec_lo["y_hat"] - y_lo).abs().max().item(), 1e-5)
+        self.assertLess((dec_hi["y_hat"] - y_hi).abs().max().item(), 1e-5)
 
 
 if __name__ == "__main__":

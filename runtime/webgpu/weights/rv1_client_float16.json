@@ -1,0 +1,755 @@
+{
+  "format": "rv1_webgpu_client_v14",
+  "dtype": "float16",
+  "totalParameters": 881576,
+  "totalBytes": 1763152,
+  "tensors": [
+    {
+      "name": "z_mean",
+      "shape": [
+        1,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 0,
+      "byteLength": 128
+    },
+    {
+      "name": "z_log_scale",
+      "shape": [
+        1,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 128,
+      "byteLength": 128
+    },
+    {
+      "name": "log_gain_dec",
+      "shape": [
+        4,
+        96,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 256,
+      "byteLength": 768
+    },
+    {
+      "name": "log_gain_v_dec",
+      "shape": [
+        4,
+        32,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1024,
+      "byteLength": 256
+    },
+    {
+      "name": "motion.v_log_scale",
+      "shape": [
+        1,
+        32,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1280,
+      "byteLength": 64
+    },
+    {
+      "name": "motion.ms_stage1.0.weight",
+      "shape": [
+        256,
+        32,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 1344,
+      "byteLength": 147456
+    },
+    {
+      "name": "motion.ms_stage1.0.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "float16",
+      "byteOffset": 148800,
+      "byteLength": 512
+    },
+    {
+      "name": "motion.ms_stage1.3.dw.weight",
+      "shape": [
+        64,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 149312,
+      "byteLength": 1152
+    },
+    {
+      "name": "motion.ms_stage1.3.pw.weight",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 150464,
+      "byteLength": 8192
+    },
+    {
+      "name": "motion.ms_stage1.3.pw.bias",
+      "shape": [
+        64
+      ],
+      "dtype": "float16",
+      "byteOffset": 158656,
+      "byteLength": 128
+    },
+    {
+      "name": "motion.ms_stage2.0.weight",
+      "shape": [
+        192,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 158784,
+      "byteLength": 24576
+    },
+    {
+      "name": "motion.ms_stage2.0.bias",
+      "shape": [
+        192
+      ],
+      "dtype": "float16",
+      "byteOffset": 183360,
+      "byteLength": 384
+    },
+    {
+      "name": "motion.ms_stage2.3.weight",
+      "shape": [
+        56,
+        48,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 183744,
+      "byteLength": 48384
+    },
+    {
+      "name": "motion.ms_stage2.3.bias",
+      "shape": [
+        56
+      ],
+      "dtype": "float16",
+      "byteOffset": 232128,
+      "byteLength": 112
+    },
+    {
+      "name": "hyper.h_s.0.weight",
+      "shape": [
+        256,
+        64,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 232240,
+      "byteLength": 294912
+    },
+    {
+      "name": "hyper.h_s.0.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "float16",
+      "byteOffset": 527152,
+      "byteLength": 512
+    },
+    {
+      "name": "hyper.h_s.3.weight",
+      "shape": [
+        576,
+        64,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 527664,
+      "byteLength": 663552
+    },
+    {
+      "name": "hyper.h_s.3.bias",
+      "shape": [
+        576
+      ],
+      "dtype": "float16",
+      "byteOffset": 1191216,
+      "byteLength": 1152
+    },
+    {
+      "name": "context.prior_fuse.0.weight",
+      "shape": [
+        128,
+        192,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1192368,
+      "byteLength": 49152
+    },
+    {
+      "name": "context.prior_fuse.0.bias",
+      "shape": [
+        128
+      ],
+      "dtype": "float16",
+      "byteOffset": 1241520,
+      "byteLength": 256
+    },
+    {
+      "name": "context.wf1_head.0.weight",
+      "shape": [
+        128,
+        144,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1241776,
+      "byteLength": 36864
+    },
+    {
+      "name": "context.wf1_head.0.bias",
+      "shape": [
+        128
+      ],
+      "dtype": "float16",
+      "byteOffset": 1278640,
+      "byteLength": 256
+    },
+    {
+      "name": "context.wf1_head.2.weight",
+      "shape": [
+        96,
+        128,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1278896,
+      "byteLength": 24576
+    },
+    {
+      "name": "context.wf1_head.2.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 1303472,
+      "byteLength": 192
+    },
+    {
+      "name": "context.spatial_a.0.weight",
+      "shape": [
+        48,
+        1,
+        5,
+        5
+      ],
+      "dtype": "float16",
+      "byteOffset": 1303664,
+      "byteLength": 2400
+    },
+    {
+      "name": "context.spatial_a.1.weight",
+      "shape": [
+        96,
+        48,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1306064,
+      "byteLength": 9216
+    },
+    {
+      "name": "context.spatial_a.1.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 1315280,
+      "byteLength": 192
+    },
+    {
+      "name": "context.cross_b1.0.weight",
+      "shape": [
+        48,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 1315472,
+      "byteLength": 864
+    },
+    {
+      "name": "context.cross_b1.1.weight",
+      "shape": [
+        96,
+        48,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1316336,
+      "byteLength": 9216
+    },
+    {
+      "name": "context.cross_b1.1.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 1325552,
+      "byteLength": 192
+    },
+    {
+      "name": "context.wf2_a_head.0.weight",
+      "shape": [
+        128,
+        224,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1325744,
+      "byteLength": 57344
+    },
+    {
+      "name": "context.wf2_a_head.0.bias",
+      "shape": [
+        128
+      ],
+      "dtype": "float16",
+      "byteOffset": 1383088,
+      "byteLength": 256
+    },
+    {
+      "name": "context.wf2_a_head.2.weight",
+      "shape": [
+        96,
+        128,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1383344,
+      "byteLength": 24576
+    },
+    {
+      "name": "context.wf2_a_head.2.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 1407920,
+      "byteLength": 192
+    },
+    {
+      "name": "context.wf2_b_head.0.weight",
+      "shape": [
+        128,
+        224,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1408112,
+      "byteLength": 57344
+    },
+    {
+      "name": "context.wf2_b_head.0.bias",
+      "shape": [
+        128
+      ],
+      "dtype": "float16",
+      "byteOffset": 1465456,
+      "byteLength": 256
+    },
+    {
+      "name": "context.wf2_b_head.2.weight",
+      "shape": [
+        96,
+        128,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1465712,
+      "byteLength": 24576
+    },
+    {
+      "name": "context.wf2_b_head.2.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 1490288,
+      "byteLength": 192
+    },
+    {
+      "name": "context.spatial_b.0.weight",
+      "shape": [
+        48,
+        1,
+        5,
+        5
+      ],
+      "dtype": "float16",
+      "byteOffset": 1490480,
+      "byteLength": 2400
+    },
+    {
+      "name": "context.spatial_b.1.weight",
+      "shape": [
+        96,
+        48,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1492880,
+      "byteLength": 9216
+    },
+    {
+      "name": "context.spatial_b.1.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 1502096,
+      "byteLength": 192
+    },
+    {
+      "name": "context.cross_b2.0.weight",
+      "shape": [
+        48,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 1502288,
+      "byteLength": 864
+    },
+    {
+      "name": "context.cross_b2.1.weight",
+      "shape": [
+        96,
+        48,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1503152,
+      "byteLength": 9216
+    },
+    {
+      "name": "context.cross_b2.1.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 1512368,
+      "byteLength": 192
+    },
+    {
+      "name": "context.wf3_b_head.0.weight",
+      "shape": [
+        128,
+        320,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1512560,
+      "byteLength": 81920
+    },
+    {
+      "name": "context.wf3_b_head.0.bias",
+      "shape": [
+        128
+      ],
+      "dtype": "float16",
+      "byteOffset": 1594480,
+      "byteLength": 256
+    },
+    {
+      "name": "context.wf3_b_head.2.weight",
+      "shape": [
+        96,
+        128,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1594736,
+      "byteLength": 24576
+    },
+    {
+      "name": "context.wf3_b_head.2.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 1619312,
+      "byteLength": 192
+    },
+    {
+      "name": "decoder.in_proj.weight",
+      "shape": [
+        96,
+        96,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1619504,
+      "byteLength": 18432
+    },
+    {
+      "name": "decoder.in_proj.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 1637936,
+      "byteLength": 192
+    },
+    {
+      "name": "decoder.res1a.dw.weight",
+      "shape": [
+        96,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 1638128,
+      "byteLength": 1728
+    },
+    {
+      "name": "decoder.res1a.pw.weight",
+      "shape": [
+        96,
+        96,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1639856,
+      "byteLength": 18432
+    },
+    {
+      "name": "decoder.res1a.pw.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 1658288,
+      "byteLength": 192
+    },
+    {
+      "name": "decoder.res1b.dw.weight",
+      "shape": [
+        96,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 1658480,
+      "byteLength": 1728
+    },
+    {
+      "name": "decoder.res1b.pw.weight",
+      "shape": [
+        96,
+        96,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1660208,
+      "byteLength": 18432
+    },
+    {
+      "name": "decoder.res1b.pw.bias",
+      "shape": [
+        96
+      ],
+      "dtype": "float16",
+      "byteOffset": 1678640,
+      "byteLength": 192
+    },
+    {
+      "name": "decoder.up1.weight",
+      "shape": [
+        256,
+        96,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1678832,
+      "byteLength": 49152
+    },
+    {
+      "name": "decoder.up1.bias",
+      "shape": [
+        256
+      ],
+      "dtype": "float16",
+      "byteOffset": 1727984,
+      "byteLength": 512
+    },
+    {
+      "name": "decoder.res2a.dw.weight",
+      "shape": [
+        64,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 1728496,
+      "byteLength": 1152
+    },
+    {
+      "name": "decoder.res2a.pw.weight",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1729648,
+      "byteLength": 8192
+    },
+    {
+      "name": "decoder.res2a.pw.bias",
+      "shape": [
+        64
+      ],
+      "dtype": "float16",
+      "byteOffset": 1737840,
+      "byteLength": 128
+    },
+    {
+      "name": "decoder.res2b.dw.weight",
+      "shape": [
+        64,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 1737968,
+      "byteLength": 1152
+    },
+    {
+      "name": "decoder.res2b.pw.weight",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1739120,
+      "byteLength": 8192
+    },
+    {
+      "name": "decoder.res2b.pw.bias",
+      "shape": [
+        64
+      ],
+      "dtype": "float16",
+      "byteOffset": 1747312,
+      "byteLength": 128
+    },
+    {
+      "name": "decoder.res2c.dw.weight",
+      "shape": [
+        64,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 1747440,
+      "byteLength": 1152
+    },
+    {
+      "name": "decoder.res2c.pw.weight",
+      "shape": [
+        64,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1748592,
+      "byteLength": 8192
+    },
+    {
+      "name": "decoder.res2c.pw.bias",
+      "shape": [
+        64
+      ],
+      "dtype": "float16",
+      "byteOffset": 1756784,
+      "byteLength": 128
+    },
+    {
+      "name": "decoder.up2.weight",
+      "shape": [
+        48,
+        64,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 1756912,
+      "byteLength": 6144
+    },
+    {
+      "name": "decoder.up2.bias",
+      "shape": [
+        48
+      ],
+      "dtype": "float16",
+      "byteOffset": 1763056,
+      "byteLength": 96
+    }
+  ]
+}
