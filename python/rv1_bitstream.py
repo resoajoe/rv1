@@ -959,10 +959,14 @@ def decode_nal_to_frame(
     _commit_gpu()
     t_rans_base_ms = (time.perf_counter() - t_rans_base_0) * 1000.0
 
-    # 2. Lightweight Synthesis (71.8k params) + TCM H/8 State + Conditional CrossBandDetailPredictor (1.4k params)
+    # 2. Lightweight Synthesis (71.8k params) + Conditional TCM H/8 State + CrossBandDetailPredictor (1.4k params)
     # Fuse b_hat + d_base_t into a single contiguous GPU FP16->FP32 cast & CPU transfer (1 Metal sync, 0 extra copies!)
     t_synth_0 = time.perf_counter()
-    dec_out, f_hat_t = codec.decoder.forward_with_tcm(r_hat_unscaled, tcm_ch=codec.motion.tcm_ch)
+    if need_ll1_ref:
+        dec_out, f_hat_t = codec.decoder.forward_with_tcm(r_hat_unscaled, tcm_ch=codec.motion.tcm_ch)
+    else:
+        dec_out = codec.decoder(r_hat_unscaled)
+        f_hat_t = None
     b_hat = b_pred + dec_out
     d_base_pred_np: Optional[np.ndarray] = None
     if needs_base_detail_prior:

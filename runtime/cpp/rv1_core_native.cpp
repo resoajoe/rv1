@@ -691,10 +691,14 @@ static void keccak_f1600_native(uint64_t st[25]) {
     };
     uint64_t bc[5];
     for (int round = 0; round < 24; ++round) {
-        for (int i = 0; i < 5; ++i) bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+        bc[0] = st[0] ^ st[5] ^ st[10] ^ st[15] ^ st[20];
+        bc[1] = st[1] ^ st[6] ^ st[11] ^ st[16] ^ st[21];
+        bc[2] = st[2] ^ st[7] ^ st[12] ^ st[17] ^ st[22];
+        bc[3] = st[3] ^ st[8] ^ st[13] ^ st[18] ^ st[23];
+        bc[4] = st[4] ^ st[9] ^ st[14] ^ st[19] ^ st[24];
         for (int i = 0; i < 5; ++i) {
             uint64_t t = bc[(i + 4) % 5] ^ rotl64_kc(bc[(i + 1) % 5], 1);
-            for (int j = 0; j < 25; j += 5) st[j + i] ^= t;
+            st[i] ^= t; st[i + 5] ^= t; st[i + 10] ^= t; st[i + 15] ^= t; st[i + 20] ^= t;
         }
         uint64_t t = st[1];
         for (int i = 0; i < 24; ++i) {
@@ -704,8 +708,12 @@ static void keccak_f1600_native(uint64_t st[25]) {
             t = tmp;
         }
         for (int j = 0; j < 25; j += 5) {
-            for (int i = 0; i < 5; ++i) bc[i] = st[j + i];
-            for (int i = 0; i < 5; ++i) st[j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5];
+            uint64_t b0 = st[j], b1 = st[j + 1], b2 = st[j + 2], b3 = st[j + 3], b4 = st[j + 4];
+            st[j]     = b0 ^ ((~b1) & b2);
+            st[j + 1] = b1 ^ ((~b2) & b3);
+            st[j + 2] = b2 ^ ((~b3) & b4);
+            st[j + 3] = b3 ^ ((~b4) & b0);
+            st[j + 4] = b4 ^ ((~b0) & b1);
         }
         st[0] ^= RC[round];
     }
@@ -715,6 +723,7 @@ struct Shake256Sponge {
     uint64_t st[25];
     uint8_t  buf[136];
     size_t   pos;
+    int      word_pos;
 
     void init_and_absorb_short(const uint8_t* in, size_t in_len) {
         std::memset(st, 0, sizeof(st));
@@ -732,17 +741,15 @@ struct Shake256Sponge {
         keccak_f1600_native(st);
         for (int i = 0; i < 17; ++i) write_u64_le_kc(buf + i * 8, st[i]);
         pos = 0;
+        word_pos = 0;
     }
 
-    uint64_t next_u64() {
-        if (pos + 8 <= 136) {
-            uint64_t v = read_u64_le_kc(buf + pos);
-            pos += 8;
-            return v;
+    inline uint64_t next_u64() {
+        if (word_pos == 17) {
+            keccak_f1600_native(st);
+            word_pos = 0;
         }
-        uint8_t out8[8];
-        squeeze(out8, 8);
-        return read_u64_le_kc(out8);
+        return st[word_pos++];
     }
 
     void squeeze(uint8_t* out, size_t out_len) {
