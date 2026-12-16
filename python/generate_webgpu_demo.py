@@ -76,15 +76,18 @@ def _psnr(a: np.ndarray, b: np.ndarray) -> float:
 
 def main():
     parser = argparse.ArgumentParser(description="Build standalone Multi-Frame WebGPU .rv1 browser demo in docs/")
-    parser.add_argument("--checkpoint", type=str, default=os.path.join(ROOT_DIR, "checkpoints", "rv1_v15_unified.pt"))
+    parser.add_argument("--checkpoint", type=str, default=os.path.join(ROOT_DIR, "checkpoints", "rv1_v16_unified.pt"))
     parser.add_argument("--test-video-dir", type=str, default=os.path.join(ROOT_DIR, "data", "test_video"))
     parser.add_argument("--docs-dir", type=str, default=os.path.join(ROOT_DIR, "docs"))
     parser.add_argument("--num-frames", type=int, default=5)
     parser.add_argument("--q-level", type=float, default=2.35)
     parser.add_argument("--detail-step", type=float, default=0.064)
+    parser.add_argument("--rdo-steps", type=int, default=2)
     args = parser.parse_args()
 
     ckpt_path = args.checkpoint
+    if not os.path.exists(ckpt_path):
+        ckpt_path = os.path.join(ROOT_DIR, "checkpoints", "rv1_v15_unified.pt")
     if not os.path.exists(ckpt_path):
         ckpt_path = os.path.join(ROOT_DIR, "checkpoints", "rv1_q3_high.pt")
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
@@ -114,8 +117,10 @@ def main():
         dtype="float16",
     )
 
-    for fname in ("rv1_decode.wgsl", "rv1_bitstream_web.js", "rv1_player.js"):
-        shutil.copy2(os.path.join(ROOT_DIR, "runtime", "webgpu", fname), os.path.join(webgpu_dst, fname))
+    for fname in ("rv1_decode.wgsl", "rv1_bitstream_web.js", "rv1_player.js", "rv1_wasm_simd.wasm"):
+        src_p = os.path.join(ROOT_DIR, "runtime", "webgpu", fname)
+        if os.path.exists(src_p):
+            shutil.copy2(src_p, os.path.join(webgpu_dst, fname))
     for wname in ("rv1_client_float16.bin", "rv1_client_float16.json", "rv1_decoder_float16.bin", "rv1_decoder_float16.json"):
         shutil.copy2(os.path.join(rt_weights, wname), os.path.join(webgpu_dst, wname))
 
@@ -139,7 +144,8 @@ def main():
         pqc_dsa_pk=dsa_pk,
         enable_pframe_stc=True,
         use_rdoq=True,
-        metadata={"encoder": "RV1-v1.5.0", "clip": source_name},
+        rdo_steps=args.rdo_steps,
+        metadata={"encoder": "RV1-v1.6.0", "clip": source_name},
     )
 
     dec_clip = decode_rv1_container(codec, clip_bytes, pqc_kem_sk=kem_sk)
@@ -188,7 +194,7 @@ def main():
                 gop_sigs_hex[gid_str] = dec_kf["stc_payload"].hex()
 
     meta = {
-        "version": "1.5.0",
+        "version": "1.6.0",
         "sourceClip": source_name,
         "width": W,
         "height": H,
@@ -214,6 +220,7 @@ def main():
         "detailPredictorParams": det_prior_params,
         "clientTotalParams": cli_manifest["totalParameters"],
         "masterSecretHex": tels[0]["master_secret"].hex(),
+        "mlkem768SecretKeyHex": kem_sk.hex(),
         "provenanceDigestHex": tels[0]["provenance_digest"].hex(),
         "mldsa65SignatureHex": dec0["stc_payload"].hex(),
         "mldsa65PublicKeyHex": dsa_pk.hex(),
@@ -233,7 +240,7 @@ def main():
         json.dump(meta, f, indent=2)
 
     print(
-        f"[RV1 v1.5 WebGPU Demo] Built {clip_path} ({T} frames, {len(clip_bytes):,} B = {meta['clipBpp']:.4f} bpp, "
+        f"[RV1 v1.6 WebGPU+WASM Demo] Built {clip_path} ({T} frames, {len(clip_bytes):,} B = {meta['clipBpp']:.4f} bpp, "
         f"I/P ratio={ip_ratio:.2f}x, SFU={len(sfu_clip_bytes):,} B, "
         f"Clip PSNR={meta['pythonClipPsnrDb']:.2f} dB, SFU PSNR={meta['pythonSfuClipPsnrDb']:.2f} dB, "
         f"Merkle+ML-DSA-65 STC={T}/{T} VERIFIED)"

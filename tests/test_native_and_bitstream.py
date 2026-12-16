@@ -408,6 +408,100 @@ class TestNativeAndBitstream(unittest.TestCase):
         self.assertEqual(dec64["frames_tchw"].shape, (34, 3, 128, 128))
         self.assertEqual(dec64["container"]["gop_size"], 64)
 
+    def test_v16_no_splitmix_and_dpb_stripe_race_determinism(self):
+        """Regression test for external v1.5 review: zero SplitMix64 PRNG anywhere + zero multi-thread DPB stripe race."""
+        import glob
+        from rv1_core import _pure_py_hyperprior_fy, decrypt_hyperprior_symbols, encrypt_hyperprior_symbols
+        from rv1_native import inv_dwt_2level_v13_mt
+
+        # 1. Static source audit: zero occurrences of non-cryptographic SplitMix64 across python/ and runtime/
+        root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        src_patterns = [
+            os.path.join(root_dir, "python", "*.py"),
+            os.path.join(root_dir, "runtime", "cpp", "*.cpp"),
+            os.path.join(root_dir, "runtime", "wasm", "*.c"),
+            os.path.join(root_dir, "runtime", "webgpu", "*.js"),
+        ]
+        for pat in src_patterns:
+            for p in glob.glob(pat):
+                with open(p, "r", encoding="utf-8") as f:
+                    txt = f.read().lower()
+                self.assertNotIn("splitmix", txt, f"Found banned non-cryptographic PRNG in {p}")
+
+        # 2. Pure-Python SHAKE-256 Fisher-Yates must match C++ native SHAKE-256 Fisher-Yates bit-for-bit
+        rng = np.random.default_rng(2026)
+        z_orig = rng.integers(-25, 26, size=(64, 8, 8), dtype=np.int32)
+        key32 = bytes(range(1, 33))
+        z_cpp_enc = encrypt_hyperprior_symbols(z_orig, key32, frame_id=42)
+        z_py_enc = _pure_py_hyperprior_fy(z_orig, key32, frame_id=42, encrypt=True)
+        self.assertTrue(np.array_equal(z_cpp_enc, z_py_enc))
+        self.assertTrue(np.array_equal(decrypt_hyperprior_symbols(z_cpp_enc, key32, frame_id=42), z_orig))
+
+        # 3. 8-thread inv_dwt_2level_v13_mt with need_ycbcr_padded=True must have zero stripe-boundary data race
+        b_hat = rng.standard_normal((12, 64, 64)).astype(np.float32) * 0.25
+        q_init = rng.integers(-8, 9, size=(3, 128, 128), dtype=np.int32)
+        pred_3 = rng.standard_normal((3, 128, 128)).astype(np.float32) * 0.18
+        step = 0.05
+        scales = np.array([step, step, step * 1.35], dtype=np.float32)[:, None, None]
+        v = pred_3 / scales
+        expected_q_dpb = q_init + np.where(v >= 0.0, v + 0.5, v - 0.5).astype(np.int32)
+
+        ref_rgb = None
+        ref_ycbcr = None
+        for _ in range(32):
+            q_work = q_init.copy()
+            rgb_np, _, _, yc_np = inv_dwt_2level_v13_mt(
+                b_hat, q_work, pred_3, step, 2.0, 256, 256, 256, 256,
+                need_half_rgb=False, need_ll1=True, need_ycbcr_padded=True,
+                reuse_buffers=False, detail_channels=3,
+            )
+            self.assertTrue(np.array_equal(q_work, expected_q_dpb))
+            if ref_rgb is None:
+                ref_rgb = rgb_np
+                ref_ycbcr = yc_np
+            else:
+                self.assertTrue(np.array_equal(rgb_np, ref_rgb))
+                self.assertTrue(np.array_equal(yc_np, ref_ycbcr))
+
+    def test_v16_streaming_ring_dpb_o1_seek_and_10bit_hdr(self):
+        """Verify 10-bit BT.2020-PQ HDR container flags, O(1) GOP seeking, and <= 3 active ring-buffer DPB slots."""
+        from rv1_bitstream import (
+            CONTAINER_FLAG_10BIT_HDR,
+            CONTAINER_FLAG_BT2020_PQ,
+            decode_rv1_container_iter,
+            unpack_rv1_container,
+        )
+
+        torch.manual_seed(116)
+        codec = ResoaV1Codec().eval()
+        rng = np.random.default_rng(116)
+        frames = rng.uniform(0.1, 0.9, size=(8, 3, 128, 128)).astype(np.float32)
+        stream, _ = encode_video_to_rv1_container(
+            codec,
+            frames,
+            q_base=2.0,
+            detail_step_base=0.06,
+            gop_size=4,
+            enable_pframe_stc=False,
+            bit_depth=10,
+            color_space="bt2020",
+        )
+        info = unpack_rv1_container(stream)
+        self.assertTrue(bool(info["container_flags"] & CONTAINER_FLAG_10BIT_HDR))
+        self.assertTrue(bool(info["container_flags"] & CONTAINER_FLAG_BT2020_PQ))
+        self.assertEqual(info["bit_depth"], 10)
+        self.assertEqual(info["color_space"], "bt2020")
+
+        full_dec = decode_rv1_container(codec, stream)
+        # Seek directly to frame 6 (inside GOP #2 [frames 4..7]): must skip GOP #1 and match full_dec[6:8] bit-for-bit!
+        sought = list(decode_rv1_container_iter(codec, stream, start_frame=6, end_frame=8))
+        self.assertEqual(len(sought), 2)
+        self.assertEqual(sought[0][2]["index"], 6)
+        self.assertTrue(np.allclose(sought[0][1], full_dec["frames_tchw"][6], atol=1e-6))
+        self.assertTrue(np.allclose(sought[1][1], full_dec["frames_tchw"][7], atol=1e-6))
+        for _, _, rep in decode_rv1_container_iter(codec, stream):
+            self.assertLessEqual(rep["dpb_active_slots"], 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

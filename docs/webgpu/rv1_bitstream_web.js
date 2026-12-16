@@ -282,6 +282,211 @@ export function computePframeMerkleTag(kAuth, gopAnchorDigest, refFrameDigest, f
 }
 
 const _GOP_REFERENCED_CACHE = new Map();
+const _GOP_LAST_NEEDED_CACHE = new Map();
+
+export const CONTAINER_FLAG_PQC_ENCRYPTED = 1 << 0;
+export const CONTAINER_FLAG_HAS_DSA_PUBKEY = 1 << 1;
+export const CONTAINER_FLAG_MERKLE_STC = 1 << 2;
+export const CONTAINER_FLAG_10BIT_HDR = 1 << 3;
+export const CONTAINER_FLAG_BT2020_PQ = 1 << 4;
+
+// =====================================================================
+// 2b. WEBASSEMBLY SIMD RUNTIME (FIPS-203 ML-KEM-768, FIPS-204 ML-DSA-65, 14-BIT rANS & STC)
+// =====================================================================
+export class Rv1WasmRuntime {
+  constructor(instance, mem, tblPtr, arenaStart) {
+    this.instance = instance;
+    this.exports = instance.exports;
+    this.mem = mem;
+    this.tblPtr = tblPtr;
+    this.arenaStart = arenaStart;
+    this.top = arenaStart;
+  }
+
+  static async load(wasmSource = null) {
+    let wasmBytes = null;
+    if (wasmSource instanceof Uint8Array || wasmSource instanceof ArrayBuffer) {
+      wasmBytes = wasmSource;
+    } else {
+      const targetUrl = wasmSource || new URL("./rv1_wasm_simd.wasm", import.meta.url);
+      const urlStr = typeof targetUrl === "string" ? targetUrl : targetUrl.href;
+      if (urlStr.startsWith("file://")) {
+        const fsMod = await import("node:fs/promises");
+        const urlMod = await import("node:url");
+        wasmBytes = await fsMod.readFile(urlMod.fileURLToPath(urlStr));
+      } else if (typeof fetch === "function") {
+        const resp = await fetch(urlStr);
+        if (!resp.ok) throw new Error(`Failed to fetch WASM SIMD module (${resp.status}): ${urlStr}`);
+        wasmBytes = await resp.arrayBuffer();
+      } else {
+        const fsMod = await import("node:fs/promises");
+        wasmBytes = await fsMod.readFile(urlStr);
+      }
+    }
+
+    const mem = new WebAssembly.Memory({ initial: 512 }); // 32 MB initial arena (auto-grows for 4K/8K)
+    const { instance } = await WebAssembly.instantiate(wasmBytes, {
+      env: {
+        __linear_memory: mem,
+        __stack_pointer: new WebAssembly.Global({ value: "i32", mutable: true }, 262144),
+        __indirect_function_table: new WebAssembly.Table({ initial: 0, element: "anyfunc" }),
+      },
+    });
+    const ex = instance.exports;
+    const tblBytes = ex.rv1_wasm_tables_bytes() >>> 0;
+    const tblPtr = 524288; // Safely above 256KB stack + linked static data segments
+    const arenaStart = (tblPtr + tblBytes + 63) & ~63;
+    ex.rv1_wasm_init(tblPtr);
+    return new Rv1WasmRuntime(instance, mem, tblPtr, arenaStart);
+  }
+
+  _reset() {
+    this.top = this.arenaStart;
+  }
+
+  _alloc(byteLen) {
+    const aligned = (this.top + 15) & ~15;
+    const nextTop = aligned + Math.max(16, byteLen);
+    const curBytes = this.mem.buffer.byteLength;
+    if (nextTop > curBytes) {
+      const extraPages = Math.ceil((nextTop - curBytes) / 65536) + 16;
+      this.mem.grow(extraPages);
+    }
+    this.top = nextTop;
+    return aligned;
+  }
+
+  _putU8(arr) {
+    const p = this._alloc(arr.length);
+    new Uint8Array(this.mem.buffer).set(arr, p);
+    return p;
+  }
+
+  mlkem768Decaps(dkBytes, ctBytes) {
+    if (!dkBytes || dkBytes.length !== 2400) throw new Error("ML-KEM-768 secret key must be 2,400 bytes");
+    if (!ctBytes || ctBytes.length !== 1088) throw new Error("ML-KEM-768 ciphertext must be 1,088 bytes");
+    this._reset();
+    const dkP = this._putU8(dkBytes);
+    const ctP = this._putU8(ctBytes);
+    const ssP = this._alloc(32);
+    const rc = this.exports.rv1_wasm_mlkem768_decaps(dkP, ctP, ssP);
+    if (rc !== 0) throw new Error("WASM ML-KEM-768 decapsulation failed");
+    return new Uint8Array(this.mem.buffer.slice(ssP, ssP + 32));
+  }
+
+  mlkem768EncapsDet(ekBytes, m32Bytes) {
+    if (!ekBytes || ekBytes.length !== 1184) throw new Error("ML-KEM-768 public key must be 1,184 bytes");
+    if (!m32Bytes || m32Bytes.length !== 32) throw new Error("ML-KEM-768 seed m must be 32 bytes");
+    this._reset();
+    const ekP = this._putU8(ekBytes);
+    const mP = this._putU8(m32Bytes);
+    const ctP = this._alloc(1088);
+    const ssP = this._alloc(32);
+    const rc = this.exports.rv1_wasm_mlkem768_encaps_det(ekP, mP, ctP, ssP);
+    if (rc !== 0) throw new Error("WASM ML-KEM-768 encapsulation failed");
+    return {
+      ciphertext: new Uint8Array(this.mem.buffer.slice(ctP, ctP + 1088)),
+      sharedSecret: new Uint8Array(this.mem.buffer.slice(ssP, ssP + 32)),
+    };
+  }
+
+  mldsa65Verify(pkBytes, msgBytes, sigBytes) {
+    if (!pkBytes || pkBytes.length !== 1952 || !sigBytes || sigBytes.length !== 3309 || !msgBytes) {
+      return false;
+    }
+    this._reset();
+    const pkP = this._putU8(pkBytes);
+    const msgP = this._putU8(msgBytes);
+    const sigP = this._putU8(sigBytes);
+    return this.exports.rv1_wasm_mldsa65_verify(pkP, msgP, msgBytes.length, sigP, sigBytes.length) === 1;
+  }
+
+  decryptHyperprior(zEncI32, C, hw, key32, frameId) {
+    this._reset();
+    const count = C * hw;
+    const zInP = this._alloc(count * 4);
+    const zOutP = this._alloc(count * 4);
+    const permP = this._alloc(hw * 4);
+    const keyP = this._putU8(key32);
+    new Int32Array(this.mem.buffer, zInP, count).set(zEncI32);
+    this.exports.rv1_wasm_decrypt_hyperprior(zInP, C, hw, keyP, frameId >>> 0, zOutP, permP);
+    return new Int32Array(this.mem.buffer.slice(zOutP, zOutP + count * 4));
+  }
+
+  ransDecodeGaussianIdxMt(inBuf, scaleIndices, count) {
+    this._reset();
+    const inP = this._putU8(inBuf);
+    const idxP = this._putU8(scaleIndices);
+    const outP = this._alloc(count * 4);
+    const rc = this.exports.rv1_wasm_rans_decode_gaussian_mt(inP, inBuf.length, idxP, count, outP);
+    if (rc !== 0) throw new Error("WASM Gaussian rANS decode failed");
+    return new Int32Array(this.mem.buffer.slice(outP, outP + count * 4));
+  }
+
+  ransDecodeCheckerboardFloat32(inBuf, sidxChw, C, H, W, parity, signKey, frameNonceBig, outF32 = null, outChOffset = 0) {
+    this._reset();
+    const halfCount = C * H * (W >> 1);
+    const totalOut = (outChOffset + C) * H * W;
+    const inP = this._putU8(inBuf);
+    const sidxP = this._putU8(sidxChw);
+    const keyP = signKey ? this._putU8(signKey) : 0;
+    const outP = this._alloc(totalOut * 4);
+    if (outF32) {
+      new Float32Array(this.mem.buffer, outP, Math.min(totalOut, outF32.length)).set(
+        outF32.subarray(0, Math.min(totalOut, outF32.length))
+      );
+    }
+    const scIdxP = this._alloc(halfCount);
+    const scOutP = this._alloc(halfCount * 4);
+    const nonceLo = Number(frameNonceBig & 0xffffffffn) >>> 0;
+    const nonceHi = Number((frameNonceBig >> 32n) & 0xffffffffn) >>> 0;
+    const rc = this.exports.rv1_wasm_rans_decode_checkerboard_mt(
+      inP, inBuf.length, sidxP, C, H, W, parity,
+      keyP, signKey ? 1 : 0, nonceLo, nonceHi,
+      outP, outChOffset, scIdxP, scOutP
+    );
+    if (rc !== 0) throw new Error("WASM Checkerboard rANS decode failed");
+    if (outF32) {
+      const startEl = outChOffset * H * W;
+      const sliceLen = C * H * W;
+      outF32.set(new Float32Array(this.mem.buffer, outP + startEl * 4, sliceLen), startEl);
+      return outF32;
+    }
+    return new Float32Array(this.mem.buffer.slice(outP, outP + C * H * W * 4));
+  }
+
+  ransDecodeDetail2dMt(inBuf, C, H, W, signKey, frameNonceBig) {
+    this._reset();
+    const total = C * H * W;
+    const cap = Math.max(total * 2, 65536);
+    const inP = this._putU8(inBuf);
+    const keyP = signKey ? this._putU8(signKey) : 0;
+    const outP = this._alloc(total * 4);
+    const scI32P = this._alloc(cap * 4);
+    const lutP = this._alloc(16384);
+    const nonceLo = Number(frameNonceBig & 0xffffffffn) >>> 0;
+    const nonceHi = Number((frameNonceBig >> 32n) & 0xffffffffn) >>> 0;
+    const rc = this.exports.rv1_wasm_rans_decode_detail_2d_mt(
+      inP, inBuf.length, C, H, W,
+      keyP, signKey ? 1 : 0, nonceLo, nonceHi,
+      outP, scI32P, cap, lutP
+    );
+    if (rc !== 0) throw new Error("WASM 0xD2 Detail 2D-rANS decode failed");
+    return new Int32Array(this.mem.buffer.slice(outP, outP + total * 4));
+  }
+
+  extractWetPaperStcSubbands(qDetailChw, halfH, halfW, kSteg, payloadByteLen) {
+    this._reset();
+    const useCount = Math.min(qDetailChw.length, 2 * halfH * halfW);
+    const qP = this._alloc(useCount * 4);
+    new Int32Array(this.mem.buffer, qP, useCount).set(qDetailChw.subarray(0, useCount));
+    const keyP = this._putU8(kSteg);
+    const outP = this._alloc(payloadByteLen);
+    const actualLen = this.exports.rv1_wasm_stc_extract_subbands(qP, halfH, halfW, keyP, payloadByteLen, outP);
+    if (actualLen < 0) throw new Error("WASM Wet-Paper STC extraction failed (insufficient cover)");
+    return new Uint8Array(this.mem.buffer.slice(outP, outP + actualLen));
+  }
+}
 
 export function validateGopSize(gopSize = 32) {
   const gs = Number(gopSize) | 0;
@@ -322,6 +527,23 @@ export function isGopReferenceFrame(frameIdx, gopSize = 32) {
   return getGopReferencedIndices(gs).has(frameIdx % gs);
 }
 
+export function getGopLastNeededMap(gopSize = 32) {
+  const gs = validateGopSize(gopSize);
+  let cached = _GOP_LAST_NEEDED_CACHE.get(gs);
+  if (!cached) {
+    cached = new Map();
+    for (let u = 1; u < gs; u++) {
+      const r = getGopReference(u, gs);
+      if (r !== null) {
+        const prev = cached.get(r) ?? -1;
+        if (u > prev) cached.set(r, u);
+      }
+    }
+    _GOP_LAST_NEEDED_CACHE.set(gs, cached);
+  }
+  return cached;
+}
+
 export function computeGopHopDepth(frameIdx, gopSize = 32) {
   const gs = validateGopSize(gopSize);
   let hops = 0;
@@ -353,6 +575,10 @@ export function unpackRv1Container(uint8) {
       fps: 30.0,
       numFrames: 1,
       defaultQ: p.qLevel,
+      bitDepth: 8,
+      colorSpace: "bt709",
+      is10BitHdr: false,
+      isBt2020Pq: false,
       pqcDsaPk: null,
       metadata: {},
       frames: [
@@ -453,9 +679,114 @@ export function unpackRv1Container(uint8) {
     fps: fpsNum / fpsDen,
     numFrames,
     defaultQ: qU6 / 21.0,
+    bitDepth: (containerFlags & CONTAINER_FLAG_10BIT_HDR) ? 10 : 8,
+    colorSpace: (containerFlags & (CONTAINER_FLAG_10BIT_HDR | CONTAINER_FLAG_BT2020_PQ)) ? "bt2020" : "bt709",
+    is10BitHdr: Boolean(containerFlags & CONTAINER_FLAG_10BIT_HDR),
+    isBt2020Pq: Boolean(containerFlags & CONTAINER_FLAG_BT2020_PQ),
     pqcDsaPk,
     metadata,
     frames,
+  };
+}
+
+export function parseRv1ContainerHeaderAndIndex(prefixUint8) {
+  if (
+    prefixUint8.length < CONTAINER_HDR_SIZE ||
+    prefixUint8[0] !== 0x52 ||
+    prefixUint8[1] !== 0x56 ||
+    prefixUint8[2] !== 0x31 ||
+    prefixUint8[3] !== 0x56
+  ) {
+    throw new Error("Invalid RV1V container header magic");
+  }
+  const dv = new DataView(prefixUint8.buffer, prefixUint8.byteOffset, prefixUint8.byteLength);
+  const version = dv.getUint8(4);
+  const containerFlags = dv.getUint8(5);
+  const gopSize = dv.getUint16(6, true);
+  const width = dv.getUint16(8, true);
+  const height = dv.getUint16(10, true);
+  const fpsNum = dv.getUint16(12, true);
+  const fpsDen = Math.max(1, dv.getUint16(14, true));
+  const numFrames = dv.getUint32(16, true);
+  const qU6 = dv.getUint8(20);
+  const dsaLen = dv.getUint16(24, true);
+  const metaLen = dv.getUint16(26, true);
+  const totalPrefixBytes = CONTAINER_HDR_SIZE + dsaLen + metaLen + numFrames * CONTAINER_IDX_SIZE;
+
+  if (prefixUint8.length < totalPrefixBytes) {
+    return {
+      complete: false,
+      totalPrefixBytes,
+      version,
+      containerFlags,
+      gopSize,
+      width,
+      height,
+      fpsNum,
+      fpsDen,
+      numFrames,
+      dsaLen,
+      metaLen,
+    };
+  }
+
+  let pos = CONTAINER_HDR_SIZE;
+  const pqcDsaPk = dsaLen > 0 ? prefixUint8.slice(pos, pos + dsaLen) : null;
+  pos += dsaLen;
+  let metadata = {};
+  if (metaLen > 0) {
+    try {
+      metadata = JSON.parse(new TextDecoder().decode(prefixUint8.subarray(pos, pos + metaLen)));
+    } catch (_e) {
+      metadata = {};
+    }
+  }
+  pos += metaLen;
+
+  const entries = [];
+  for (let i = 0; i < numFrames; i++) {
+    const off = dv.getUint32(pos, true);
+    const len = dv.getUint32(pos + 4, true);
+    const gid = dv.getUint16(pos + 8, true);
+    const fidx = dv.getUint16(pos + 10, true);
+    const refU8 = dv.getUint8(pos + 12);
+    const packedFtFlags = dv.getUint8(pos + 13);
+    const qMilli = dv.getUint16(pos + 14, true);
+    pos += CONTAINER_IDX_SIZE;
+    entries.push({
+      index: i,
+      offset: off,
+      length: len,
+      gopId: gid,
+      frameIdx: fidx,
+      refIdx: refU8,
+      frameType: packedFtFlags & 0x03,
+      flags: (packedFtFlags >> 2) & 0x3f,
+      qLevel: qMilli / 1000.0,
+    });
+  }
+
+  return {
+    complete: true,
+    isContainer: true,
+    totalPrefixBytes,
+    version,
+    containerFlags,
+    gopSize,
+    width,
+    height,
+    fpsNum,
+    fpsDen,
+    fps: fpsNum / fpsDen,
+    numFrames,
+    defaultQ: qU6 / 21.0,
+    bitDepth: (containerFlags & CONTAINER_FLAG_10BIT_HDR) ? 10 : 8,
+    colorSpace: (containerFlags & (CONTAINER_FLAG_10BIT_HDR | CONTAINER_FLAG_BT2020_PQ)) ? "bt2020" : "bt709",
+    is10BitHdr: Boolean(containerFlags & CONTAINER_FLAG_10BIT_HDR),
+    isBt2020Pq: Boolean(containerFlags & CONTAINER_FLAG_BT2020_PQ),
+    pqcDsaPk,
+    metadata,
+    entries,
   };
 }
 
@@ -467,7 +798,9 @@ export function packRv1ContainerFromParsed(info, nalList) {
   const metaStr = info.metadata && Object.keys(info.metadata).length > 0 ? JSON.stringify(info.metadata) : "";
   const metaBytes = metaStr ? ASCII_ENC.encode(metaStr) : new Uint8Array(0);
 
-  let cflags = dsaBytes.length > 0 ? 2 : 0;
+  let cflags =
+    (dsaBytes.length > 0 ? CONTAINER_FLAG_HAS_DSA_PUBKEY : 0) |
+    ((info.containerFlags || 0) & (CONTAINER_FLAG_10BIT_HDR | CONTAINER_FLAG_BT2020_PQ));
   for (const nal of nalList) {
     const p = parseRv1Nal(nal);
     if (p.hasPqcHdr) cflags |= 1;
@@ -524,75 +857,66 @@ export function stripContainerDetailSfu(uint8, leafOnly = false) {
 }
 
 // =====================================================================
-// 3. SPLITMIX64, FISHER-YATES HYPERPRIOR CIPHER & SIGN UNMASKING
+// 3. PURE FIPS-202 SHAKE-256 FISHER-YATES HYPERPRIOR CIPHER & SIGN UNMASKING
 // =====================================================================
-function splitmix64Next(stateObj) {
-  let z = (stateObj.x + 0x9e3779b97f4a7c15n) & MASK64;
-  stateObj.x = z;
-  z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & MASK64;
-  z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & MASK64;
-  return (z ^ (z >> 31n)) & MASK64;
-}
-
 export function decryptHyperpriorSymbols(zEnc, C, hw, key32, frameId) {
-  const msg = new Uint8Array(48);
+  const permBytes = hw > 1 ? (hw - 1) * 4 : 0;
+  const signBytes = (hw + 7) >> 3;
+  const msg = new Uint8Array(52);
   msg.set(key32.subarray(0, 32), 0);
-  msg.set(ASCII_ENC.encode("|RV1_Z_FY|"), 32);
-  let fid = BigInt(frameId);
-  for (let i = 0; i < 6; i++) msg[42 + i] = Number((fid >> BigInt(8 * i)) & 0xffn);
+  msg.set(ASCII_ENC.encode("|RV1_Z_FY_V16|"), 32);
+  const mdv = new DataView(msg.buffer);
+  mdv.setUint32(46, frameId >>> 0, true);
 
-  const seeds = shake256(msg, C * 16);
-  const sdv = new DataView(seeds.buffer, seeds.byteOffset, seeds.byteLength);
   const zOut = new Int32Array(C * hw);
   const perm = new Int32Array(hw);
-  const sg = new Int8Array(hw);
 
   for (let c = 0; c < C; c++) {
-    const s0 = sdv.getBigUint64(c * 16, true);
-    const s1 = sdv.getBigUint64(c * 16 + 8, true);
-    const stObj = { x: (s0 ^ ((s1 * 0x9e3779b97f4a7c15n) & MASK64)) & MASK64 };
+    mdv.setUint16(50, c & 0xffff, true);
+    const ks = shake256(msg, permBytes + signBytes);
+    const kdv = new DataView(ks.buffer, ks.byteOffset, ks.byteLength);
 
     for (let i = 0; i < hw; i++) perm[i] = i;
+    let off = 0;
     for (let i = hw - 1; i > 0; i--) {
-      const r = splitmix64Next(stObj) & 0xffffffffn;
+      const r = BigInt(kdv.getUint32(off, true));
+      off += 4;
       const j = Number((r * BigInt(i + 1)) >> 32n);
       const tmp = perm[i];
       perm[i] = perm[j];
       perm[j] = tmp;
     }
-    let i = 0;
-    for (; i + 64 <= hw; i += 64) {
-      const bits = splitmix64Next(stObj);
-      for (let b = 0; b < 64; b++) sg[i + b] = (bits >> BigInt(b)) & 1n ? -1 : 1;
-    }
-    if (i < hw) {
-      const bits = splitmix64Next(stObj);
-      for (let b = 0; i + b < hw; b++) sg[i + b] = (bits >> BigInt(b)) & 1n ? -1 : 1;
-    }
     const base = c * hw;
     for (let k = 0; k < hw; k++) {
-      zOut[base + perm[k]] = zEnc[base + k] * sg[k];
+      const sg = (ks[permBytes + (k >> 3)] >> (k & 7)) & 1 ? -1 : 1;
+      zOut[base + perm[k]] = zEnc[base + k] * sg;
     }
   }
   return zOut;
 }
 
 function applyStripeSignMask(data, offset, len, key32, nonceBig) {
-  if (!key32) return;
-  const kdv = new DataView(key32.buffer, key32.byteOffset, 16);
-  const s0 = kdv.getBigUint64(0, true);
-  const s1 = kdv.getBigUint64(8, true);
-  const stObj = { x: (s0 ^ ((s1 * 0x9e3779b97f4a7c15n) & MASK64) ^ (nonceBig & MASK64)) & MASK64 };
+  if (!key32 || len <= 0) return;
+  const msg = new Uint8Array(54);
+  msg.set(key32.subarray(0, 32), 0);
+  msg.set(ASCII_ENC.encode("|RV1_SIGN_V16|"), 32);
+  new DataView(msg.buffer).setBigUint64(46, nonceBig & MASK64, true);
+
+  const nWords = (len + 63) >> 6;
+  const ks = shake256(msg, nWords * 8);
+  const kdv = new DataView(ks.buffer, ks.byteOffset, ks.byteLength);
+
   let i = 0;
-  for (; i + 64 <= len; i += 64) {
-    const bits = splitmix64Next(stObj);
+  let wIdx = 0;
+  for (; i + 64 <= len; i += 64, wIdx++) {
+    const bits = kdv.getBigUint64(wIdx * 8, true);
     for (let b = 0; b < 64; b++) {
       const v = data[offset + i + b];
       if (v !== 0 && ((bits >> BigInt(b)) & 1n)) data[offset + i + b] = -v;
     }
   }
   if (i < len) {
-    const bits = splitmix64Next(stObj);
+    const bits = kdv.getBigUint64(wIdx * 8, true);
     for (let b = 0; i + b < len; b++) {
       const v = data[offset + i + b];
       if (v !== 0 && ((bits >> BigInt(b)) & 1n)) data[offset + i + b] = -v;
@@ -601,18 +925,16 @@ function applyStripeSignMask(data, offset, len, key32, nonceBig) {
 }
 
 function tileSignMask64(key32, frameNonceBig, c, ty0, tx0) {
-  const kdv = new DataView(key32.buffer, key32.byteOffset, 16);
-  const s0 = kdv.getBigUint64(0, true);
-  const s1 = kdv.getBigUint64(8, true);
-  const st =
-    (s0 ^
-      ((s1 * 0x9e3779b97f4a7c15n) & MASK64) ^
-      (frameNonceBig & MASK64) ^
-      ((BigInt(c) * 0x517cc1b727220a95n) & MASK64) ^
-      ((BigInt(ty0) * 0xbf58476d1ce4e5b9n) & MASK64) ^
-      ((BigInt(tx0) * 0x94d049bb133111ebn) & MASK64)) &
-    MASK64;
-  return splitmix64Next({ x: st });
+  const msg = new Uint8Array(66);
+  msg.set(key32.subarray(0, 32), 0);
+  msg.set(ASCII_ENC.encode("|RV1_TILE_V16|"), 32);
+  const dv = new DataView(msg.buffer);
+  dv.setBigUint64(46, frameNonceBig & MASK64, true);
+  dv.setUint32(54, c >>> 0, true);
+  dv.setUint32(58, ty0 >>> 0, true);
+  dv.setUint32(62, tx0 >>> 0, true);
+  const out8 = shake256(msg, 8);
+  return new DataView(out8.buffer, out8.byteOffset, 8).getBigUint64(0, true);
 }
 
 // =====================================================================
@@ -1060,12 +1382,13 @@ export function extractWetPaperStcSubbands(qDetailChw, halfH, halfW, kSteg, payl
   const cols = STC_H_HAT_H7[w];
   const useN = M * w;
 
-  const seedBytes = shake256(concatBytes(kSteg, ASCII_ENC.encode("|RV1_STC_COPRIME|")), 8);
-  const seedBig = new DataView(seedBytes.buffer).getBigUint64(0, false); // big-endian matching Python
-  const stObj = { x: seedBig };
+  const d16 = shake256(concatBytes(kSteg, ASCII_ENC.encode("|RV1_STC_COPRIME|")), 16);
+  const sdv = new DataView(d16.buffer, d16.byteOffset, 16);
+  const r0 = sdv.getBigUint64(0, true);
+  const r1 = sdv.getBigUint64(8, true);
   const modN = BigInt(totalN);
-  const start = splitmix64Next(stObj) % modN;
-  let stride = (splitmix64Next(stObj) % modN) | 1n;
+  const start = r0 % modN;
+  let stride = (r1 % modN) | 1n;
   while (gcdBig(stride, modN) !== 1n) {
     stride = (stride + 1n) % modN;
     if (stride === 0n) stride = 1n;
@@ -1274,15 +1597,20 @@ function splitMuAndSigma(raw, halfCh, hw) {
   const mu = raw.subarray(0, halfCh * hw);
   const logS = raw.subarray(halfCh * hw, 2 * halfCh * hw);
   const sidx = new Uint8Array(halfCh * hw);
+  const cAdd = Math.fround(2.207274913);
+  const cMul = Math.fround(10.6848905);
+  const cMin = Math.fround(-2.2);
+  const cMax = Math.fround(3.6);
   for (let i = 0; i < sidx.length; i++) {
-    const ls = Math.min(3.6, Math.max(-2.2, logS[i]));
-    const idx = Math.floor((ls + 2.207274913) * 10.6848905 + 0.5);
+    const ls = Math.min(cMax, Math.max(cMin, Math.fround(logS[i])));
+    const scaled = Math.fround(Math.fround(ls + cAdd) * cMul);
+    const idx = Math.floor(Math.fround(scaled + 0.5));
     sidx[i] = idx < 0 ? 0 : idx > 63 ? 63 : idx;
   }
   return { mu, sidx };
 }
 
-function interpLogGainDec(bankTensor, qLevel, channels) {
+export function interpLogGainDec(bankTensor, qLevel, channels) {
   const q = Math.max(0.0, Math.min(3.0, qLevel));
   const i0 = Math.min(Math.floor(q), 2);
   const i1 = i0 + 1;
@@ -1554,7 +1882,70 @@ export function quantizeContinuousLumaDetailJs(detail3, step, qWireOrNull = null
   return out;
 }
 
-function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeights) {
+function conv3x3DenseStride2Gelu(x, inCh, outCh, inH, inW, weight, bias) {
+  const outH = inH >> 1;
+  const outW = inW >> 1;
+  const inHw = inH * inW;
+  const outHw = outH * outW;
+  const out = new Float32Array(outCh * outHw);
+  for (let oc = 0; oc < outCh; oc++) {
+    const bVal = bias ? bias[oc] : 0.0;
+    const outOff = oc * outHw;
+    out.fill(bVal, outOff, outOff + outHw);
+    for (let ic = 0; ic < inCh; ic++) {
+      const inOff = ic * inHw;
+      const wBase = (oc * inCh + ic) * 9;
+      for (let oy = 0; oy < outH; oy++) {
+        const by = oy * 2;
+        const dstRow = outOff + oy * outW;
+        for (let ox = 0; ox < outW; ox++) {
+          const bx = ox * 2;
+          let acc = 0.0;
+          for (let ky = -1; ky <= 1; ky++) {
+            const sy = by + ky;
+            if (sy < 0 || sy >= inH) continue;
+            const rIn = inOff + sy * inW;
+            const kwRow = wBase + (ky + 1) * 3 + 1;
+            for (let kx = -1; kx <= 1; kx++) {
+              const sx = bx + kx;
+              if (sx >= 0 && sx < inW) acc += x[rIn + sx] * weight[kwRow + kx];
+            }
+          }
+          out[dstRow + ox] += acc;
+        }
+      }
+    }
+    for (let p = 0; p < outHw; p++) out[outOff + p] = geluScalar(out[outOff + p]);
+  }
+  return out;
+}
+
+function downsampleFlow4xTcm(flowHalf, h2, w2) {
+  const h8 = h2 >> 2;
+  const w8 = w2 >> 2;
+  const hw2 = h2 * w2;
+  const hw8 = h8 * w8;
+  const out = new Float32Array(2 * hw8);
+  for (let c = 0; c < 2; c++) {
+    const cIn = c * hw2;
+    const cOut = c * hw8;
+    for (let oy = 0; oy < h8; oy++) {
+      const by = oy * 4;
+      for (let ox = 0; ox < w8; ox++) {
+        const bx = ox * 4;
+        let acc = 0.0;
+        for (let dy = 0; dy < 4; dy++) {
+          const r = cIn + (by + dy) * w2 + bx;
+          acc += flowHalf[r] + flowHalf[r + 1] + flowHalf[r + 2] + flowHalf[r + 3];
+        }
+        out[cOut + oy * w8 + ox] = acc * (1.0 / 64.0);
+      }
+    }
+  }
+  return out;
+}
+
+function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeights, fRefHat = null, wasm = null) {
   const motionCh = 32;
   const vH = padH >> 5;
   const vW = padW >> 5;
@@ -1576,7 +1967,9 @@ function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeigh
     const idx = sigmaToScaleIdx(Math.exp(Math.min(3.6, Math.max(-2.2, vLogScale[c]))));
     vSidx.fill(idx, c * vHw, (c + 1) * vHw);
   }
-  const vInt = ransDecodeGaussianIdxMt(segMotion, vSidx, motionCh * vHw);
+  const vInt = wasm
+    ? wasm.ransDecodeGaussianIdxMt(segMotion, vSidx, motionCh * vHw)
+    : ransDecodeGaussianIdxMt(segMotion, vSidx, motionCh * vHw);
   const gvDec = interpLogGainDec(clientWeights["log_gain_v_dec"], qLevel, motionCh);
   const vHat = new Float32Array(motionCh * vHw);
   for (let c = 0; c < motionCh; c++) {
@@ -1599,7 +1992,7 @@ function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeigh
     clientWeights["motion.ms_stage1.3.pw.weight"].data,
     clientWeights["motion.ms_stage1.3.pw.bias"].data
   );
-  const tempEntCtx = h16.subarray(0, 48 * yHw);
+  const tempEntCtx = new Float32Array(h16.subarray(0, 48 * yHw));
 
   // ms_stage2: Conv1x1(64->192) -> PixelShuffle(2) [48, h8, w8] -> GELU -> Conv3x3(48->104 or 56) -> PixelShuffle(2)
   let h8Feat = conv1x1(
@@ -1634,6 +2027,25 @@ function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeigh
     }
   }
 
+  let fWarpH8 = null;
+  const hasTcm = Boolean(fRefHat && clientWeights["motion.tcm_ent_proj.0.weight"] && clientWeights["motion.tcm_base_head.0.weight"]);
+  if (hasTcm) {
+    const flowH8 = downsampleFlow4xTcm(flowHalf, h2, w2);
+    fWarpH8 = warpLatentBorder(fRefHat, 24, h8, w8, flowH8);
+    const tcmMid = conv3x3DenseStride2Gelu(
+      fWarpH8, 24, 32, h8, w8,
+      clientWeights["motion.tcm_ent_proj.0.weight"].data,
+      clientWeights["motion.tcm_ent_proj.0.bias"].data
+    );
+    const tcmEnt = conv1x1(
+      tcmMid, 32, 48, yH, yW,
+      clientWeights["motion.tcm_ent_proj.2.weight"].data,
+      clientWeights["motion.tcm_ent_proj.2.bias"].data,
+      0
+    );
+    for (let i = 0; i < tempEntCtx.length; i++) tempEntCtx[i] += tcmEnt[i];
+  }
+
   const ll1Warped = warpLatentBorder(ll1Ref, 3, h2, w2, flowHalf);
   const bWarp = forwardDwt53Stride2Replicate(ll1Warped, h2, w2);
 
@@ -1659,6 +2071,29 @@ function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeigh
       0
     );
     for (let i = 0; i < bWarp.length; i++) bWarp[i] += bDelta[i];
+  }
+
+  if (hasTcm && fWarpH8) {
+    let tb = conv1x1(
+      fWarpH8, 24, 24, h8, w8,
+      clientWeights["motion.tcm_base_head.0.weight"].data,
+      clientWeights["motion.tcm_base_head.0.bias"].data,
+      1
+    );
+    tb = resBlockCpu(
+      tb, 24, h8, w8,
+      clientWeights["motion.tcm_base_head.2.dw.weight"].data,
+      clientWeights["motion.tcm_base_head.2.pw.weight"].data,
+      clientWeights["motion.tcm_base_head.2.pw.bias"].data
+    );
+    const tbUp = conv1x1(
+      tb, 24, 48, h8, w8,
+      clientWeights["motion.tcm_base_head.3.weight"].data,
+      clientWeights["motion.tcm_base_head.3.bias"].data,
+      0
+    );
+    const tbDelta = pixelShuffle2x(tbUp, 12, h8, w8);
+    for (let i = 0; i < bWarp.length; i++) bWarp[i] += tbDelta[i];
   }
 
   const bPred = new Float32Array(12 * hw4);
@@ -1701,13 +2136,16 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   const parsed = parseRv1Nal(uint8Nal);
 
   const masterSecret = options.masterSecretBytes || null;
+  const dsaPublicKey = options.dsaPublicKeyBytes || null;
   const expectedStcSignature = options.expectedStcSignatureBytes || null;
   const expectedProvenanceDigest = options.expectedProvenanceDigestBytes || null;
   const gopAnchorDigest = options.gopAnchorDigestBytes || null;
   const refFrameDigest = options.refFrameDigestBytes || null;
   const ll1Ref = options.ll1Ref || null;
+  const fRefHat = options.fRefHat || null;
   const qDetailRef = options.qDetailRef || null;
   const ycbcrRef = options.ycbcrRef || null;
+  const wasm = options.wasm || null;
 
   const subkeys = masterSecret ? deriveGopSubkeys(masterSecret, parsed.gopId) : null;
   const signKey = subkeys ? subkeys.kEnc : null;
@@ -1730,8 +2168,14 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
     const idx = sigmaToScaleIdx(Math.exp(Math.min(3.6, Math.max(-2.2, zLogScale[c]))));
     zSidx.fill(idx, c * zHw, (c + 1) * zHw);
   }
-  const zWire = ransDecodeGaussianIdxMt(parsed.segHyper, zSidx, hyperCh * zHw);
-  const zInt = subkeys ? decryptHyperpriorSymbols(zWire, hyperCh, zHw, subkeys.kEnc, parsed.frameIdx) : zWire;
+  const zWire = wasm
+    ? wasm.ransDecodeGaussianIdxMt(parsed.segHyper, zSidx, hyperCh * zHw)
+    : ransDecodeGaussianIdxMt(parsed.segHyper, zSidx, hyperCh * zHw);
+  const zInt = subkeys
+    ? wasm
+      ? wasm.decryptHyperprior(zWire, hyperCh, zHw, subkeys.kEnc, parsed.frameIdx)
+      : decryptHyperpriorSymbols(zWire, hyperCh, zHw, subkeys.kEnc, parsed.frameIdx)
+    : zWire;
 
   const zMean = clientWeights["z_mean"].data;
   const zHat = new Float32Array(hyperCh * zHw);
@@ -1749,7 +2193,16 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
     if (!ll1Ref) {
       throw new Error(`P-frame ${parsed.frameIdx} requires causal GOP reference frame ${parsed.refIdx} LL1 buffer`);
     }
-    const mot = decodeMotionPframeJs(parsed.segMotion, parsed.qLevel, parsed.padH, parsed.padW, ll1Ref, clientWeights);
+    const mot = decodeMotionPframeJs(
+      parsed.segMotion,
+      parsed.qLevel,
+      parsed.padH,
+      parsed.padW,
+      ll1Ref,
+      clientWeights,
+      fRefHat,
+      wasm
+    );
     bPred = mot.bPred;
     flowHalf = mot.flowHalf;
     tempEntCtx = mot.tempEntCtx;
@@ -1789,7 +2242,7 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   const wf2Bytes = parsed.segAnchor.subarray(4 + lenWf1);
   const wf3Bytes = parsed.segNonAnchor;
 
-  const rBar96 = new Int32Array(latentCh * yHw);
+  const rBar96 = wasm ? new Float32Array(latentCh * yHw) : new Int32Array(latentCh * yHw);
 
   // Wavefront 1: Slice A Even (25%)
   const wf1H = conv1x1(
@@ -1805,7 +2258,11 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
     0
   );
   const { mu: muA1, sidx: sidxWf1 } = splitMuAndSigma(wf1Raw, hc, yHw);
-  ransDecodeCheckerboardIdxMt(wf1Bytes, sidxWf1, hc, yH, yW, 0, signKey, frameNonceBig, rBar96, 0);
+  if (wasm) {
+    wasm.ransDecodeCheckerboardFloat32(wf1Bytes, sidxWf1, hc, yH, yW, 0, signKey, frameNonceBig, rBar96, 0);
+  } else {
+    ransDecodeCheckerboardIdxMt(wf1Bytes, sidxWf1, hc, yH, yW, 0, signKey, frameNonceBig, rBar96, 0);
+  }
 
   const raEvenMasked = new Float32Array(hc * yHw);
   for (let c = 0; c < hc; c++) {
@@ -1867,7 +2324,11 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   const { mu: muB1, sidx: sidxB1 } = splitMuAndSigma(rawWf2B, hc, yHw);
 
   const sidxWf2 = concatBytes(sidxA2, sidxB1);
-  ransDecodeCheckerboardIdxMt(wf2Bytes, sidxWf2, latentCh, yH, yW, 2, signKey, frameNonceBig, rBar96, 0);
+  if (wasm) {
+    wasm.ransDecodeCheckerboardFloat32(wf2Bytes, sidxWf2, latentCh, yH, yW, 2, signKey, frameNonceBig, rBar96, 0);
+  } else {
+    ransDecodeCheckerboardIdxMt(wf2Bytes, sidxWf2, latentCh, yH, yW, 2, signKey, frameNonceBig, rBar96, 0);
+  }
 
   const raFull = new Float32Array(raEvenMasked);
   const rbEvenMasked = new Float32Array(hc * yHw);
@@ -1916,7 +2377,13 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
     0
   );
   const { mu: muB2, sidx: sidxWf3 } = splitMuAndSigma(rawWf3, hc, yHw);
-  ransDecodeCheckerboardIdxMt(wf3Bytes, sidxWf3, hc, yH, yW, 1, signKey, frameNonceBig ^ WF3_NONCE_TAG, rBar96, hc);
+  if (wasm) {
+    wasm.ransDecodeCheckerboardFloat32(
+      wf3Bytes, sidxWf3, hc, yH, yW, 1, signKey, frameNonceBig ^ WF3_NONCE_TAG, rBar96, hc
+    );
+  } else {
+    ransDecodeCheckerboardIdxMt(wf3Bytes, sidxWf3, hc, yH, yW, 1, signKey, frameNonceBig ^ WF3_NONCE_TAG, rBar96, hc);
+  }
 
   const gDec = interpLogGainDec(clientWeights["log_gain_dec"], parsed.qLevel, latentCh);
   const yHat = new Float32Array(latentCh * yHw);
@@ -1952,15 +2419,34 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   const needsBaseDetailPrior = hasDetailPriorWeights && (!parsed.hasDetail || !isDetailInter);
 
   if (parsed.hasDetail) {
-    qDetail = ransDecodeDetail2dMt(parsed.segDetail, 3, halfH, halfW, signKey, frameNonceBig);
+    qDetail = wasm
+      ? wasm.ransDecodeDetail2dMt(parsed.segDetail, 3, halfH, halfW, signKey, frameNonceBig)
+      : ransDecodeDetail2dMt(parsed.segDetail, 3, halfH, halfW, signKey, frameNonceBig);
     if (parsed.hasStc && subkeys) {
       const kStegF = deriveFrameStegKey(subkeys.kSteg, parsed.frameIdx);
-      stcExtracted = extractWetPaperStcSubbands(qDetail, halfH, halfW, kStegF, parsed.stcPayloadLen);
+      stcExtracted = wasm
+        ? wasm.extractWetPaperStcSubbands(qDetail, halfH, halfW, kStegF, parsed.stcPayloadLen)
+        : extractWetPaperStcSubbands(qDetail, halfH, halfW, kStegF, parsed.stcPayloadLen);
       if (parsed.stcPayloadLen === 32 && gopAnchorDigest) {
         const expectedTag = computePframeMerkleTag(subkeys.kAuth, gopAnchorDigest, refFrameDigest, computedDigest);
         let ok = stcExtracted.length === 32;
         for (let i = 0; ok && i < 32; i++) {
           if (stcExtracted[i] !== expectedTag[i]) ok = false;
+        }
+        provenanceVerified = ok;
+      } else if (wasm && dsaPublicKey && dsaPublicKey.length === 1952 && stcExtracted.length === 3309) {
+        let ok = wasm.mldsa65Verify(dsaPublicKey, computedDigest, stcExtracted);
+        if (ok && expectedStcSignature) {
+          if (stcExtracted.length !== expectedStcSignature.length) ok = false;
+          for (let i = 0; ok && i < stcExtracted.length; i++) {
+            if (stcExtracted[i] !== expectedStcSignature[i]) ok = false;
+          }
+        }
+        if (ok && expectedProvenanceDigest) {
+          if (computedDigest.length !== expectedProvenanceDigest.length) ok = false;
+          for (let i = 0; ok && i < computedDigest.length; i++) {
+            if (computedDigest[i] !== expectedProvenanceDigest[i]) ok = false;
+          }
         }
         provenanceVerified = ok;
       } else if (expectedStcSignature && expectedProvenanceDigest) {
@@ -2116,6 +2602,7 @@ export function synthesizeAndReconstructCpu(
   h = resBlockCpu(h, 64, h8, w8, clientWeights["decoder.res2a.dw.weight"].data, clientWeights["decoder.res2a.pw.weight"].data, clientWeights["decoder.res2a.pw.bias"].data);
   h = resBlockCpu(h, 64, h8, w8, clientWeights["decoder.res2b.dw.weight"].data, clientWeights["decoder.res2b.pw.weight"].data, clientWeights["decoder.res2b.pw.bias"].data);
   h = resBlockCpu(h, 64, h8, w8, clientWeights["decoder.res2c.dw.weight"].data, clientWeights["decoder.res2c.pw.weight"].data, clientWeights["decoder.res2c.pw.bias"].data);
+  const fHat = extra.returnRefs ? h.slice(0, 24 * h8 * w8) : null;
   const bHat = pixelShuffle2x(
     conv1x1(h, 64, 48, h8, w8, clientWeights["decoder.up2.weight"].data, clientWeights["decoder.up2.bias"].data, 0),
     12, h8, w8
@@ -2187,20 +2674,60 @@ export function synthesizeAndReconstructCpu(
   const ycbcr = invLift1LevelCpu(ll1, lh1, hl1, hh1, h2, w2);
 
   const padHw = padH * padW;
+  const isBt2020 = extra.colorSpace === "bt2020";
+  const is10Bit = extra.bitDepth === 10;
+  const toneMapPq = Boolean(extra.toneMapPqHdr);
   const rgba = new Uint8ClampedArray(origH * origW * 4);
+  const rgba10 = is10Bit ? new Uint16Array(origH * origW * 4) : null;
+
+  const pqToSdr = (eVal) => {
+    const e = Math.min(1.0, Math.max(0.0, eVal));
+    const m1 = 2610.0 / 16384.0;
+    const m2 = 2523.0 / 32.0;
+    const c1 = 3424.0 / 4096.0;
+    const c2 = 2413.0 / 128.0;
+    const c3 = 2392.0 / 128.0;
+    const ep = Math.pow(e + 1e-12, 1.0 / m2);
+    const num = Math.max(ep - c1, 0.0);
+    const den = Math.max(c2 - c3 * ep, 1e-9);
+    const nits = Math.min(1.0, Math.max(0.0, Math.pow(num / den, 1.0 / m1))) * 10000.0;
+    return Math.min(1.0, Math.max(0.0, Math.pow(nits / (nits + 203.0), 1.0 / 2.2)));
+  };
+
   for (let y = 0; y < origH; y++) {
     for (let x = 0; x < origW; x++) {
       const idx = y * padW + x;
       const Y = ycbcr[idx];
       const Cb = ycbcr[padHw + idx];
       const Cr = ycbcr[2 * padHw + idx];
-      const rRaw = Y + 1.5748 * Cr;
-      const bRaw = Y + 1.8556 * Cb;
-      const gRaw = (Y - 0.2126 * rRaw - 0.0722 * bRaw) / 0.7152;
+      let rRaw, gRaw, bRaw;
+      if (isBt2020) {
+        rRaw = Y + 1.4746 * Cr;
+        bRaw = Y + 1.8814 * Cb;
+        gRaw = (Y - 0.2627 * rRaw - 0.0593 * bRaw) / 0.6780;
+      } else {
+        rRaw = Y + 1.5748 * Cr;
+        bRaw = Y + 1.8556 * Cb;
+        gRaw = (Y - 0.2126 * rRaw - 0.0722 * bRaw) / 0.7152;
+      }
+      let rC = Math.min(1.0, Math.max(0.0, rRaw));
+      let gC = Math.min(1.0, Math.max(0.0, gRaw));
+      let bC = Math.min(1.0, Math.max(0.0, bRaw));
       const dst = (y * origW + x) * 4;
-      rgba[dst] = Math.round(Math.min(1.0, Math.max(0.0, rRaw)) * 255.0);
-      rgba[dst + 1] = Math.round(Math.min(1.0, Math.max(0.0, gRaw)) * 255.0);
-      rgba[dst + 2] = Math.round(Math.min(1.0, Math.max(0.0, bRaw)) * 255.0);
+      if (rgba10) {
+        rgba10[dst] = Math.round(rC * 1023.0);
+        rgba10[dst + 1] = Math.round(gC * 1023.0);
+        rgba10[dst + 2] = Math.round(bC * 1023.0);
+        rgba10[dst + 3] = 1023;
+      }
+      if (toneMapPq) {
+        rC = pqToSdr(rC);
+        gC = pqToSdr(gC);
+        bC = pqToSdr(bC);
+      }
+      rgba[dst] = Math.round(rC * 255.0);
+      rgba[dst + 1] = Math.round(gC * 255.0);
+      rgba[dst + 2] = Math.round(bC * 255.0);
       rgba[dst + 3] = 255;
     }
   }
@@ -2210,7 +2737,7 @@ export function synthesizeAndReconstructCpu(
     if (hasDetailStream && qDetail && pred3) {
       qDetailDpb = quantizeContinuousLumaDetailJs(lumaRec3, detailStep, qDetail);
     }
-    return { rgba, ll1, ycbcr, qDetailDpb };
+    return { rgba, rgba10, ll1, fHat, ycbcr, qDetailDpb };
   }
   return rgba;
 }

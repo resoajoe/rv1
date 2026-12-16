@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Resoa-V1 (RV1) v1.5 — Multi-Frame WebGPU .rv1 Video Player &amp; PQC/Merkle-STC Inspector</title>
+  <title>Resoa-V1 (RV1) v1.6 — Real-Time WebGPU + WASM SIMD .rv1 Video Player &amp; FIPS-203/204 Inspector</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -331,16 +331,16 @@
   <div class="wrap">
     <header>
       <div>
-        <h1>Resoa-V1 (RV1) v1.5 — Multi-Frame WebGPU <code>.rv1</code> Video Player</h1>
+        <h1>Resoa-V1 (RV1) v1.6 — Real-Time WebGPU + WASM SIMD <code>.rv1</code> Video Player</h1>
         <p class="subtitle">
-          Unified Variable-Rate Wavelet-Conditioned Neural Video Codec with Per-Frame Merkle + ML-DSA-65 Wet-Paper STC Provenance &middot;
+          Wavelet-Conditioned Neural Video Codec with DCVC-TCM Memory, In-Browser WASM FIPS-203/204 PQC &amp; Per-Frame Merkle Wet-Paper STC &middot;
           <a href="https://github.com/resoajoe/rv1" target="_blank" rel="noopener">GitHub (resoajoe/rv1)</a> &middot;
           <a href="https://doi.org/10.5281/zenodo.24963985" target="_blank" rel="noopener">DOI: 10.5281/zenodo.24963985</a>
         </p>
       </div>
       <div class="chips">
-        <span class="chip gpu" id="chip-backend">Initializing WebGPU...</span>
-        <span class="chip">71.8k Base + 1.4k Detail Prior (146.5 KB FP16)</span>
+        <span class="chip gpu" id="chip-backend">Initializing WebGPU + WASM...</span>
+        <span class="chip">71.8k Synthesis + WASM FIPS-203/204</span>
         <span class="chip">16.0&times; Lower Peak VRAM</span>
       </div>
     </header>
@@ -407,7 +407,7 @@
         <div class="kv-list">
           <div class="k">Total Stream Size / BPP</div><div class="v" id="kv-stream">—</div>
           <div class="k">Active Frame Bytes / BPP</div><div class="v" id="kv-bytes">—</div>
-          <div class="k">Frame Type &amp; GOP Hop</div><div class="v" id="kv-hop">—</div>
+          <div class="k">Frame Type, GOP Hop &amp; Ring DPB</div><div class="v" id="kv-hop">—</div>
           <div class="k">Continuous Variable-Rate <code>q_level</code></div><div class="v" id="kv-q">—</div>
           <div class="k">Reference RGB-PSNR</div><div class="v" id="kv-psnr">—</div>
           <div class="k">Seg 0+M: Hyperprior + 2-Scale Motion</div><div class="v" id="kv-seg-hyp">—</div>
@@ -611,7 +611,8 @@
 
       const fBpp = (res.nalBytes * 8.0) / (res.width * res.height);
       document.getElementById("kv-bytes").textContent = `${res.nalBytes.toLocaleString()} B (${fBpp.toFixed(4)} bpp)`;
-      document.getElementById("kv-hop").textContent = `${tName} (Hop ${fRec.hopDepth}${fRec.isReference ? ", DPB Ref" : ", Leaf"})`;
+      const dpbTag = fRec.dpbActiveSlots != null ? ` · DPB ${fRec.dpbActiveSlots} slots` : "";
+      document.getElementById("kv-hop").textContent = `${tName} (Hop ${fRec.hopDepth}${fRec.isReference ? ", Ref" : ", Leaf"}${dpbTag})`;
       document.getElementById("kv-q").textContent = `q = ${res.parsed.qLevel.toFixed(2)} / 3.00`;
 
       let psnrText = "N/A (custom)";
@@ -628,7 +629,9 @@
       document.getElementById("kv-psnr").textContent = psnrText;
 
       if (res.stcSignatureBytes === 3309) {
-        document.getElementById("kv-stc").textContent = "3,309 B (FIPS-204 ML-DSA-65)";
+        document.getElementById("kv-stc").textContent = res.pqcPublicKeyVerified
+          ? "3,309 B (WASM FIPS-204 ML-DSA-65 PK Verified)"
+          : "3,309 B (FIPS-204 ML-DSA-65)";
       } else if (res.stcSignatureBytes === 32) {
         document.getElementById("kv-stc").textContent = "32 B (SHAKE-256 Merkle DAG)";
       } else {
@@ -675,23 +678,25 @@
       let tamperTargetIdx = 0;
 
       const isDemo = !customStream && Boolean(demoMeta);
-      const secretAuth = isDemo ? hexToBytes(demoMeta.masterSecretHex) : null;
-      const expSig = isDemo ? hexToBytes(demoMeta.mldsa65SignatureHex) : null;
-      const expDig = isDemo ? hexToBytes(demoMeta.provenanceDigestHex) : null;
+      const kemSk = isDemo && demoMeta.mlkem768SecretKeyHex ? hexToBytes(demoMeta.mlkem768SecretKeyHex) : null;
+      const secretFallback = isDemo && !decoder.wasm ? hexToBytes(demoMeta.masterSecretHex) : null;
 
+      // Note: When WASM SIMD is active, keyframe ML-KEM-768 decapsulation and ML-DSA-65 verification
+      // run cryptographically in-browser using ONLY `kemSecretKeyBytes` and the container's embedded
+      // 1,952-byte `pqcDsaPk` (zero external signature comparison needed!).
       const opts = {
-        masterSecretBytes: secretAuth,
-        gopMasterSecrets: isDemo ? demoMeta.gopMasterSecretsHex || null : null,
-        expectedStcSignatureBytes: expSig,
-        gopExpectedSignatures: isDemo ? demoMeta.gopSignaturesHex || null : null,
-        expectedProvenanceDigestBytes: expDig,
-        gopExpectedDigests: isDemo ? demoMeta.gopProvenanceDigestsHex || null : null,
+        kemSecretKeyBytes: kemSk,
+        masterSecretBytes: secretFallback,
+        gopMasterSecrets: isDemo && !decoder.wasm ? demoMeta.gopMasterSecretsHex || null : null,
+        expectedStcSignatureBytes: isDemo && !decoder.wasm ? hexToBytes(demoMeta.mldsa65SignatureHex) : null,
+        expectedProvenanceDigestBytes: isDemo && !decoder.wasm ? hexToBytes(demoMeta.provenanceDigestHex) : null,
         sfuDropDetail: false,
       };
 
       if (mode === "sfu") {
         opts.sfuDropDetail = true;
       } else if (mode === "wrong") {
+        opts.kemSecretKeyBytes = null;
         opts.masterSecretBytes = new Uint8Array(32).fill(0xde);
         opts.gopMasterSecrets = null;
         opts.broadcastMasterSecret = true;
@@ -702,21 +707,33 @@
       }
 
       banner.className = "status-banner";
-      statusText.textContent = "Decoding multi-frame .rv1 stream on WebGPU...";
+      statusText.textContent = "Streaming multi-frame .rv1 container via WebGPU + WASM SIMD Ring-Buffer DPB...";
       statusMetric.textContent = "";
 
-      const session = await decoder.decodeContainer(activeInput, {
-        ...opts,
-        onFrame: async (fRec, idx, total) => {
-          if (myGen !== decodeGeneration) return;
-          statusText.textContent = `Decoding .rv1 GOP frame ${idx + 1} / ${total} via ${fRec.result ? fRec.result.backend : "WebGPU"}...`;
-          if (idx === 0 && fRec.result) {
-            drawRgba(fRec.result.rgba, fRec.result.width, fRec.result.height);
-          }
-          await new Promise((r) => setTimeout(r, 0));
-        },
-      });
+      const activeBytes = opts.sfuDropDetail ? activeInput : activeInput;
+      const streamedFrames = [];
+      let containerRef = null;
+      let maxDpbSlotsUsed = 0;
+      for await (const fRec of decoder.decodeContainerStream(activeBytes, opts)) {
+        if (myGen !== decodeGeneration) return;
+        containerRef = fRec.container;
+        delete fRec.container;
+        if (fRec.maxDpbSlotsUsed > maxDpbSlotsUsed) maxDpbSlotsUsed = fRec.maxDpbSlotsUsed;
+        streamedFrames.push(fRec);
+        statusText.textContent = `Streaming .rv1 GOP frame ${streamedFrames.length} / ${containerRef.numFrames} via ${fRec.result ? fRec.result.backend : "WebGPU"}...`;
+        if (streamedFrames.length === 1 && fRec.result) {
+          drawRgba(fRec.result.rgba, fRec.result.width, fRec.result.height);
+        }
+        await new Promise((r) => setTimeout(r, 0));
+      }
       if (myGen !== decodeGeneration) return;
+
+      const session = {
+        container: containerRef || unpackRv1Container(activeInput),
+        streamBytes: opts.sfuDropDetail && demoMeta?.sfuClipBytes && !customStream ? demoMeta.sfuClipBytes : (containerRef ? (opts.sfuDropDetail ? streamedFrames.reduce((a, f) => a + f.nalBytes, 28 + (containerRef.pqcDsaPk?.length || 0) + streamedFrames.length * 16) : activeInput.length) : activeInput.length),
+        maxDpbSlotsUsed,
+        frames: streamedFrames,
+      };
 
       decodedSession = session;
       const nFrames = session.frames.length;
@@ -765,10 +782,18 @@
         statusMetric.textContent = `Verified ${verifiedCount}/${nFrames} · Failed ${failedFrames.length}`;
       }
 
+      const avgFrameDecodeMs =
+        session.frames.reduce((acc, f) => acc + (f.result?.timings?.totalMs || 0), 0) /
+        Math.max(1, session.frames.length);
+
       window.__RV1_DEMO_STATE__ = {
         ready: true,
         mode,
         backend: f0Res ? f0Res.backend : "unknown",
+        wasmAccelerated: Boolean(f0Res?.wasmAccelerated),
+        pqcPublicKeyVerified: Boolean(f0Res?.pqcPublicKeyVerified),
+        maxDpbSlotsUsed: session.maxDpbSlotsUsed || 0,
+        avgFrameDecodeMs: Number(avgFrameDecodeMs.toFixed(2)),
         numFrames: nFrames,
         verifiedCount,
         failedCount: failedFrames.length,

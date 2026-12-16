@@ -13,6 +13,7 @@ build/
 *.mkv
 checkpoints/*.pt
 !checkpoints/.gitkeep
+!checkpoints/rv1_v16_unified.pt
 data/
 paper/figures/*.tmp
 .DS_Store

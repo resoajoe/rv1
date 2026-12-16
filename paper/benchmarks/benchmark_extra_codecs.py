@@ -1,5 +1,5 @@
-"""Benchmark libx264 (H.264/AVC) and libvpx-vp9 (VP9) on the exact same held-out Xiph test clips
-as Experiment 1 in run_all.py, and merge them into paper/benchmarks/results.json."""
+"""Benchmark libx264 (H.264/AVC) and libvpx-vp9 (VP9) on the exact same 4 held-out Xiph test clips
+x 32-frame GOPs as Experiment 1 in run_all.py, and merge BD-Rate + Equal-Quality BPP ratios into results.json."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from run_all import (
     compute_bd_rate,
+    compute_equal_quality_comparison,
     compute_ffmpeg_vmaf,
     compute_ms_ssim,
     compute_psnr,
@@ -30,7 +31,7 @@ def main():
     res_path = os.path.join(ROOT_DIR, "paper", "benchmarks", "results.json")
     data = json.load(open(res_path))
     test_dir = os.path.join(ROOT_DIR, "data", "test_video")
-    H, W, T = 576, 1024, 16
+    H, W, T = 576, 1024, 32
     clips = [
         (os.path.splitext(os.path.basename(p))[0], load_video_clip(p, T, target_hw=(H, W)))
         for p in sorted(glob.glob(os.path.join(test_dir, "*.mkv")))
@@ -45,7 +46,7 @@ def main():
 
         # 1. libx264 (H.264 / AVC medium, keyint=32)
         h264_points = []
-        for crf in [37, 32, 27, 22]:
+        for crf in [40, 35, 30, 26, 22]:
             bpps, psnrs, ssims, vmafs = [], [], [], []
             for cname, clip in clips:
                 out = os.path.join(tmpdir, f"h264_{crf}_{cname}.mkv")
@@ -70,11 +71,11 @@ def main():
                 "vmaf": round(float(np.nanmean(vmafs)), 1),
             }
             h264_points.append(pt)
-            print(f"  [x264 crf={crf}] bpp={pt['bpp']:.4f} PSNR={pt['psnr_db']:.2f}dB MS-SSIM={pt['ms_ssim']:.4f} VMAF={pt['vmaf']:.1f}")
+            print(f"  [x264 crf={crf:2d}] bpp={pt['bpp']:.4f} PSNR={pt['psnr_db']:.2f}dB MS-SSIM={pt['ms_ssim']:.4f} VMAF={pt['vmaf']:.1f}")
 
-        # 2. libvpx-vp9 (VP9 cpu-used=4, keyint=32)
+        # 2. libvpx-vp9 (VP9 cpu-used=4, keyint=32, CRF 57..23 for wide overlap)
         vp9_points = []
-        for crf in [45, 37, 30, 23]:
+        for crf in [57, 50, 43, 36, 29, 23]:
             bpps, psnrs, ssims, vmafs = [], [], [], []
             for cname, clip in clips:
                 out = os.path.join(tmpdir, f"vp9_{crf}_{cname}.mkv")
@@ -99,10 +100,11 @@ def main():
                 "vmaf": round(float(np.nanmean(vmafs)), 1),
             }
             vp9_points.append(pt)
-            print(f"  [VP9 crf={crf}] bpp={pt['bpp']:.4f} PSNR={pt['psnr_db']:.2f}dB MS-SSIM={pt['ms_ssim']:.4f} VMAF={pt['vmaf']:.1f}")
+            print(f"  [VP9  crf={crf:2d}] bpp={pt['bpp']:.4f} PSNR={pt['psnr_db']:.2f}dB MS-SSIM={pt['ms_ssim']:.4f} VMAF={pt['vmaf']:.1f}")
 
     rd = data["exp1_rd_comparison"]
     av1 = rd["svt_av1"]
+    rv1 = rd["rv1"]
     rd["x264"] = h264_points
     rd["vp9"] = vp9_points
     rd["bd_rate_x264_vs_av1_psnr_pct"] = round(
@@ -111,9 +113,19 @@ def main():
     rd["bd_rate_vp9_vs_av1_psnr_pct"] = round(
         compute_bd_rate([p["bpp"] for p in av1], [p["psnr_db"] for p in av1], [p["bpp"] for p in vp9_points], [p["psnr_db"] for p in vp9_points]), 2
     )
+    rd["equal_quality_rv1_vs_x264_psnr"] = compute_equal_quality_comparison(
+        [p["bpp"] for p in h264_points], [p["psnr_db"] for p in h264_points],
+        [p["bpp"] for p in rv1], [p["psnr_db"] for p in rv1],
+        metric_name="RGB-PSNR (dB) vs x264",
+    )
+    rd["equal_quality_rv1_vs_vp9_psnr"] = compute_equal_quality_comparison(
+        [p["bpp"] for p in vp9_points], [p["psnr_db"] for p in vp9_points],
+        [p["bpp"] for p in rv1], [p["psnr_db"] for p in rv1],
+        metric_name="RGB-PSNR (dB) vs VP9",
+    )
     with open(res_path, "w") as f:
         json.dump(data, f, indent=2)
-    print(f"[Extra Codecs] Merged x264 & VP9 into {res_path}")
+    print(f"[Extra Codecs] Merged x264 & VP9 (4 clips x 32 frames) into {res_path}")
 
 
 if __name__ == "__main__":

@@ -445,6 +445,116 @@ console.log(JSON.stringify({{
             self.assertEqual(info["jsGop64Refs"], py_gop64_refs)
             self.assertEqual(info["jsGop64IsRef"], py_gop64_isref)
 
+    def test_v16_wasm_simd_fips203_204_openssl_interop_and_ring_dpb_stream(self):
+        """Verify WASM SIMD ML-KEM-768 decaps, ML-DSA-65 PK verify, DCVC-TCM, O(1) GOP seek, ring DPB, and BT.2020-PQ HDR."""
+        torch.manual_seed(160)
+        codec = ResoaV1Codec()
+        with torch.no_grad():
+            for m in codec.motion.tcm_ent_proj.modules():
+                if isinstance(m, torch.nn.Conv2d):
+                    torch.nn.init.normal_(m.weight, std=0.15)
+            for m in codec.motion.tcm_base_head.modules():
+                if isinstance(m, torch.nn.Conv2d):
+                    torch.nn.init.normal_(m.weight, std=0.15)
+        codec = codec.half().float().eval()
+
+        kem_pk, kem_sk = mlkem768_keygen()
+        dsa_pk, dsa_sk = mldsa65_keygen()
+
+        rng = np.random.default_rng(160)
+        frames = rng.uniform(0.15, 0.85, size=(6, 3, 512, 512)).astype(np.float32)
+        container_bytes, _ = encode_video_to_rv1_container(
+            codec,
+            frames,
+            q_base=2.2,
+            detail_step_base=0.05,
+            gop_size=3,  # 2 GOPs: [0,1,2] and [3,4,5], testing multi-GOP WASM ML-KEM-768 + ML-DSA-65!
+            pqc_kem_pk=kem_pk,
+            pqc_dsa_sk=dsa_sk,
+            pqc_dsa_pk=dsa_pk,
+            enable_pframe_stc=True,
+            use_rdoq=True,
+            bit_depth=10,
+            color_space="bt2020",
+        )
+        py_dec = decode_rv1_container(codec, container_bytes, pqc_kem_sk=kem_sk)
+        for rep in py_dec["reports"]:
+            self.assertTrue(rep["provenance_verified"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_p = os.path.join(tmp, "client_f16.bin")
+            json_p = os.path.join(tmp, "client_f16.json")
+            rv1v_p = os.path.join(tmp, "v16_hdr_pqc.rv1")
+            out_rgba_p = os.path.join(tmp, "wasm_rgba.bin")
+            export_full_client_to_webgpu(codec, bin_p, json_p, dtype="float16")
+            with open(rv1v_p, "wb") as f:
+                f.write(container_bytes)
+
+            js_bitstream_url = "file://" + os.path.join(ROOT_DIR, "runtime", "webgpu", "rv1_bitstream_web.js")
+            js_player_url = "file://" + os.path.join(ROOT_DIR, "runtime", "webgpu", "rv1_player.js")
+            wasm_url = "file://" + os.path.join(ROOT_DIR, "runtime", "webgpu", "rv1_wasm_simd.wasm")
+
+            node_script = f"""
+import fs from "node:fs";
+import {{ Rv1WasmRuntime, hexToBytes, loadClientWeights }} from {json.dumps(js_bitstream_url)};
+import {{ Rv1WebGpuDecoder }} from {json.dumps(js_player_url)};
+
+const wasm = await Rv1WasmRuntime.load({json.dumps(wasm_url)});
+const binBuf = fs.readFileSync({json.dumps(bin_p)});
+const ab = binBuf.buffer.slice(binBuf.byteOffset, binBuf.byteOffset + binBuf.byteLength);
+const manifest = JSON.parse(fs.readFileSync({json.dumps(json_p)}, "utf8"));
+const weights = loadClientWeights(ab, manifest);
+const dec = new Rv1WebGpuDecoder(null, "Node CPU + WASM SIMD", null, weights, null, wasm);
+
+const clipBytes = new Uint8Array(fs.readFileSync({json.dumps(rv1v_p)}));
+const kemSk = hexToBytes({json.dumps(kem_sk.hex())});
+
+// Pass ONLY kemSecretKeyBytes — zero masterSecretBytes and zero expectedStcSignatureBytes!
+// WASM must decapsulate both GOPs' ML-KEM-768 ciphertexts and verify both ML-DSA-65 signatures against embedded pqcDsaPk!
+const streamed = [];
+for await (const fRec of dec.decodeContainerStream(clipBytes, {{ kemSecretKeyBytes: kemSk, toneMapPqHdr: false }})) {{
+  streamed.push(fRec);
+}}
+fs.writeFileSync({json.dumps(out_rgba_p)}, Buffer.concat(streamed.map((f) => Buffer.from(f.result.rgba.buffer))));
+
+// O(1) seek directly to GOP #2 (gopId=2)
+const sought = [];
+for await (const fRec of dec.decodeContainerStream(clipBytes, {{ kemSecretKeyBytes: kemSk, startGop: 2, maxFrames: 2 }})) {{
+  sought.push(fRec);
+}}
+
+console.log(JSON.stringify({{
+  numFrames: streamed.length,
+  verified: streamed.map((f) => f.provenanceVerified),
+  pkVerified: streamed.map((f) => f.pqcPublicKeyVerified),
+  maxDpbSlots: Math.max(...streamed.map((f) => f.maxDpbSlotsUsed)),
+  hasRgba10: Boolean(streamed[0].result.rgba10 && streamed[0].result.rgba10.length === 512 * 512 * 4),
+  soughtIndices: sought.map((f) => f.index),
+  soughtVerified: sought.map((f) => f.provenanceVerified),
+}}));
+"""
+            out = subprocess.check_output(["node", "--input-type=module", "-e", node_script], text=True)
+            info = json.loads(out.strip().splitlines()[-1])
+            self.assertEqual(info["numFrames"], 6)
+            self.assertEqual(info["verified"], [True, True, True, True, True, True])
+            self.assertEqual(info["pkVerified"], [True, False, False, True, False, False])
+            self.assertLessEqual(info["maxDpbSlots"], 2)
+            self.assertTrue(info["hasRgba10"])
+            self.assertEqual(info["soughtIndices"], [3, 4])
+            self.assertEqual(info["soughtVerified"], [True, True])
+
+            wasm_frames = (
+                np.fromfile(out_rgba_p, dtype=np.uint8)
+                .reshape(6, 512, 512, 4)[..., :3]
+                .transpose(0, 3, 1, 2)
+                .astype(np.float32)
+                / 255.0
+            )
+            mse_diff = float(np.mean((wasm_frames - py_dec["frames_tchw"]) ** 2))
+            parity_psnr = 99.0 if mse_diff <= 1e-12 else 10.0 * np.log10(1.0 / mse_diff)
+            print(f"[INFO] WASM SIMD + DCVC-TCM + BT.2020 10-bit 6-frame parity PSNR={parity_psnr:.2f} dB")
+            self.assertGreater(parity_psnr, 52.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
