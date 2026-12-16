@@ -160,20 +160,13 @@ def stc_extract(stego_bits: np.ndarray, num_msg_bits: int, h: int = 7, w: int = 
 
 def _stc_coprime_indices(key: bytes, total_n: int, use_n: int) -> np.ndarray:
     """
-    Deterministic O(use_n) keyed bijection matching rv1_stc_gather_lsb_fast in C++.
-    Avoids O(total_n) permutation allocation (150ms -> <0.5ms at 4K!).
+    Deterministic O(use_n) pure FIPS-202 SHAKE-256 keyed bijection matching rv1_stc_gather_lsb_fast in C++/WASM/JS.
+    Avoids O(total_n) permutation allocation (150ms -> <0.5ms at 4K) with zero non-cryptographic PRNG state!
     """
-    seed = int.from_bytes(hashlib.shake_256(key + b"|RV1_STC_COPRIME|").digest(8), "big")
-    # Match splitmix64 exactly
-    def splitmix64(x: int) -> Tuple[int, int]:
-        x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
-        z = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
-        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
-        return x, (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
-
-    st, r0 = splitmix64(seed)
+    d16 = hashlib.shake_256(key + b"|RV1_STC_COPRIME|").digest(16)
+    r0 = int.from_bytes(d16[:8], "little")
+    r1 = int.from_bytes(d16[8:16], "little")
     start = r0 % total_n
-    st, r1 = splitmix64(st)
     stride = (r1 % total_n) | 1
     while math.gcd(stride, total_n) != 1:
         stride = (stride + 1) % total_n
@@ -354,8 +347,10 @@ def extract_wet_paper_stc_subbands(
         sel = _ll1_texture_priority_indices(ll1_hat, k_steg, total_n)[: M * w]
         stego_bits = (np.abs(q_flat[sel]) & 1).astype(np.uint8)
     elif stc_gather_lsb_native is not None:
-        seed = int.from_bytes(hashlib.shake_256(k_steg + b"|RV1_STC_COPRIME|").digest(8), "big")
-        stego_bits = stc_gather_lsb_native(q_flat, seed, M * w)
+        d16 = hashlib.shake_256(k_steg + b"|RV1_STC_COPRIME|").digest(16)
+        r0 = int.from_bytes(d16[:8], "little")
+        r1 = int.from_bytes(d16[8:16], "little")
+        stego_bits = stc_gather_lsb_native(q_flat, r0, r1, M * w)
     else:
         sel = _stc_coprime_indices(k_steg, total_n, M * w)
         stego_bits = (np.abs(q_flat[sel]) & 1).astype(np.uint8)

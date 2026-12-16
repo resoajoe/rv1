@@ -1,78 +1,59 @@
-# Resoa-V1 (RV1) Bitstream & Architecture Specification (v1.5)
+# Resoa-V1 (RV1) Bitstream & Architecture Specification (v1.6)
 
 ## 1. Scope and Design Objectives
 
-Resoa-V1 (**RV1 v1.5**) is an open-source, wavelet-conditioned, unified variable-rate neural video codec and seekable multi-frame stream container (`RV1V`) designed for 4K (`3840×2160`) and 8K (`7680×4320`) real-time streaming, browser WebGPU video playback, and archival distribution with:
+Resoa-V1 (**RV1 v1.6**) is an open-source, wavelet-conditioned, unified variable-rate neural video codec and seekable multi-frame stream container (`RV1V`) designed for 4K (`3840×2160`) and 8K (`7680×4320`) real-time streaming, 10-bit `BT.2020-PQ` HDR delivery, full-stack browser WebGPU + WebAssembly SIMD playback, and archival distribution with:
 
 1. **Block-Hybrid Patent Avoidance:** Eliminates DCT/DST block transforms, quadtree/binary-tree (QTBT/MTT) partitioning, angular intra prediction, sub-pixel FIR interpolation filters, loop filters (deblocking/SAO/ALF), and CABAC. All non-learned primitives are public domain or expired prior art: LeGall 5/3 integer-reversible lifting wavelets (Sweldens 1996 / LeGall 1988), bilinear grid sampling, and 32-bit range Asymmetric Numeral Systems (rANS, Duda 2013).
 2. **Intrinsic 2×/4× Spatial Scalability & 16.0× VRAM Reduction:** A deterministic 2-level LeGall 5/3 lifting DWT isolates neural inference to the $H/4 \times W/4$ base subbands (`LL2, LH2, HL2, HH2`), while coding Level-1 `4:2:0` luma high-frequency subbands (`LH1_Y, HL1_Y, HH1_Y`) via wavelet-conditioned dead-zone scalar quantization and orientation-aware 2D-context 14-bit rANS. Dropping Payload Segment 3 at an SFU yields zero-transcode half-resolution decoding (4K from 8K, 1080p from 4K).
-3. **Asymmetric Compute Profile, Cross-Band Detail Prior & Unified Continuous Variable-Rate Decoding:** Pairs a high-capacity conditional SwiGLU-gated analysis encoder, closed-form **Bayesian Rate-Distortion Optimized Quantization (RDOQ)**, and a 2-scale coarse-to-fine wavelet motion estimator + $H_p/4$ wavelet warp deblur refiner with an ultra-lightweight depthwise-separable synthesis decoder (`< 150,000` parameters; specifically **`71,824` base synthesis parameters + `1,428` Cross-Band Detail Predictor parameters = `73,252` parameters / `146.5 KB` FP16** in v1.5) executable in real-time WebGPU WGSL compute shaders (`runtime/webgpu/rv1_decode.wgsl` + `docs/index.html`). Learned log-linear latent and motion gain banks serve **64 continuous quality levels** ($q \in [0.0, 3.0]$) from **one unified checkpoint** with **0 extra header bytes**.
-4. **Bounded-Drift Closed-GOP Low-Delay Pyramid & Hierarchical QP Allocation:** Enforces a 32-frame closed GOP with strictly causal anchor referencing (`I0 -> P8, P16 -> P24`), capping maximum temporal warp hops at `≤ 4` with zero B-frame reordering delay while allocating finer quantization to anchor frames and coarser quantization to non-referenced hop-4 leaf frames (`50%` of the GOP).
-5. **Native Post-Quantum Security & Wet-Paper Provenance:**
-   - Key exchange: NIST FIPS-203 **ML-KEM-768** (1,088-byte ciphertext) + **SHAKE-256** domain-separated KDF.
-   - Confidentiality: Measure-preserving, **format-compliant selective encryption** (cryptographic OpenSSL `SHAKE-256` Fisher-Yates per-channel spatial bijection + sign-bit masking on centered hyperprior $\bar{z}_t$ and branchless ARM NEON sign-bit masking across all 96 channels of $\bar{r}_t$ and all active `8×8` tiles of Level-1 detail) incurring **0.000 bits/symbol** of theoretical Shannon overhead while remaining 100% syntax-valid to unkeyed decoders.
-   - **Full-GOP Provenance (Keyframe `ML-DSA-65` + Per-P-Frame Causal-DAG Merkle STC):** Keyframes carry NIST FIPS-204 **ML-DSA-65** (3,309-byte post-quantum digital signatures) over a motion- and quality-bound SHA3-256 digest (`RV1_PROVENANCE_V1_4|...`), while every P-frame embeds a 32-byte (256-bit) **SHAKE-256 Causal-DAG Merkle Authenticator** binding `K_auth`, the keyframe anchor digest $D_0$, the immediate causal GOP reference frame's digest $D_{\text{ref}}$, and the P-frame's own digest $D_t$ via **Wet-Paper Syndrome-Trellis Codes** (STC, Filler et al. 2011, Viterbi trellis height $h=7$) into quantized luma `LH1_Y, HL1_Y` wire residuals across all 4 detail prediction modes.
+3. **Asymmetric Compute Profile, DCVC-TCM Feature Propagation, Semidefinite Latent RDO & Unified Variable-Rate Decoding:** Pairs a high-capacity conditional SwiGLU-gated analysis encoder, **DCVC-TCM Temporal Contextual Memory** (`f_hat` $24\text{-ch } H_p/8 \times W_p/8$ synthesis activations warped across causal GOP references via `tcm_ent_proj` + `tcm_base_head` with **0 extra synthesis decoder parameters**), encoder-only **Semidefinite Latent RDO** (`optimize_latents_rdo`) + closed-form **Bayesian RDOQ**, and a 2-scale coarse-to-fine wavelet motion estimator + $H_p/4$ wavelet warp deblur refiner with an ultra-lightweight depthwise-separable synthesis decoder (**`71,824` base synthesis parameters + `1,428` Cross-Band Detail Predictor parameters = `73,252` parameters / `146.5 KB` FP16**). All client neural stages execute in **23 WebGPU WGSL compute shaders** (`runtime/webgpu/rv1_decode.wgsl`) paired with a freestanding **WebAssembly SIMD** entropy/PQC/STC module (`runtime/webgpu/rv1_wasm_simd.wasm`, `126.4 KB`). Learned log-linear latent and motion gain banks serve **64 continuous quality levels** ($q \in [0.0, 3.0]$) from **one unified committed checkpoint** (`checkpoints/rv1_v16_unified.pt`) with **0 extra header bytes**.
+4. **Bounded-Drift Closed-GOP Low-Delay Pyramid & `≤ 3`-Slot Ring-Buffer DPB:** Enforces a 32-frame closed GOP with strictly causal anchor referencing (`I0 -> P8, P16 -> P24`), capping maximum temporal warp hops at `≤ 4` with zero B-frame reordering delay. Deterministic last-consumer eviction (`last_needed[r] = max{u > r : ref(u) = r}`) bounds simultaneous live DPB storage across a 32-frame GOP to at most **3 reference slots** on GPU and CPU.
+5. **Pure NIST FIPS-202/203/204 Post-Quantum Security & Wet-Paper Provenance:**
+   - **Key Exchange:** NIST FIPS-203 **ML-KEM-768** (`1,088`-byte ciphertext) + **SHAKE-256** domain-separated KDF (`ENC`, `STEG`, `AUTH`), verified bit-exact between OpenSSL 3.6+ and freestanding browser WebAssembly SIMD.
+   - **Pure `SHAKE-256` Format-Compliant Selective Cipher (Zero Non-Cryptographic PRNGs):** All non-cryptographic `SplitMix64` mixers from v1.0–v1.5 are eliminated in v1.6 across C++, Python, WebAssembly SIMD, and JavaScript. Hyperprior Fisher-Yates channel permutations and sign masks expand directly from domain-separated FIPS-202 `SHAKE-256` XOF streams (`|RV1_Z_FY_V16|`), 96-channel base wavefront sign masks expand from `|RV1_SIGN_V16|`, and active `8×8` detail tile sign masks expand from `|RV1_TILE_V16|`, incurring **0.000 bits/symbol** theoretical Shannon overhead while remaining 100% syntax-valid to unkeyed decoders.
+   - **Full-GOP Provenance (Keyframe `ML-DSA-65` + Per-P-Frame Causal-DAG Merkle STC):** Keyframes carry NIST FIPS-204 **ML-DSA-65** (`3,309`-byte post-quantum digital signatures) verified directly against the container's embedded `1,952`-byte `ML-DSA-65` public key in both C++/OpenSSL and browser WebAssembly SIMD, while every P-frame embeds a `32`-byte (`256`-bit) **SHAKE-256 Causal-DAG Merkle Authenticator** binding `K_auth`, keyframe anchor digest $D_0$, immediate causal reference digest $D_{\text{ref}}$, and frame digest $D_t$ via **Wet-Paper Syndrome-Trellis Codes** (STC, Filler et al. 2011, Viterbi trellis height $h=7$, permutation tag `|RV1_STC_COPRIME|`).
 
 ---
 
 ## 2. Formal Mathematical Pipeline
 
-### 2.1 Color Space and Padding
-Input RGB frame $X_t^{\text{RGB}} \in [0, 1]^{3 \times H \times W}$ is converted to BT.709 YCbCr:
+### 2.1 Color Space (8-Bit `BT.709` SDR & 10-Bit `BT.2020-PQ` HDR) and Alignment
+Input RGB frame $X_t^{\text{RGB}} \in [0, 1]^{3 \times H \times W}$ is converted either to ITU-R **BT.709** YCbCr (default 8-bit SDR):
 $$
 Y = 0.2126 R + 0.7152 G + 0.0722 B, \quad C_b = \frac{B - Y}{1.8556}, \quad C_r = \frac{R - Y}{1.5748}
 $$
-Before lifting analysis, $X_t$ is replicate-padded along the right/bottom edges to $(H_p, W_p) = (\lceil H / 128 \rceil \cdot 128, \lceil W / 128 \rceil \cdot 128)$ so all downsampling strides align identically across arbitrary resolutions (including 4K `3840×2160 -> 3840×2176` and 8K `7680×4320 -> 7680×4352`). Original $(W, H)$ are stored in the NAL header and cropped exactly upon decode.
+or, when `CONTAINER_FLAG_BT2020_PQ` (`0x08`) is set alongside `CONTAINER_FLAG_10BIT_HDR` (`0x04`), to ITU-R **BT.2020-NCL** YCbCr over SMPTE ST 2084 (**PQ**) transfer-encoded RGB ($m_1 = \frac{2610}{16384}, m_2 = \frac{2523}{32}, c_1 = \frac{3424}{4096}, c_2 = \frac{2413}{128}, c_3 = \frac{2392}{128}$):
+$$
+Y = 0.2627 R' + 0.6780 G' + 0.0593 B', \quad C_b = \frac{B' - Y}{1.8814}, \quad C_r = \frac{R' - Y}{1.4746}
+$$
+Before lifting analysis, $X_t$ is replicate-padded along the right/bottom edges to $(H_p, W_p) = (\lceil H / 128 \rceil \cdot 128, \lceil W / 128 \rceil \cdot 128)$ (e.g., 4K `3840×2160 -> 3840×2176`, 8K `7680×4320 -> 7680×4352`). Original $(W, H)$ are stored in the NAL header and cropped upon decode.
 
-### 2.2 Deterministic 2-Level LeGall 5/3 Lifting DWT ($\Psi^{(2)}$)
+### 2.2 Deterministic 2-Level LeGall 5/3 Lifting DWT ($\Psi^{(2)}$) & Barrier-Synchronized Multi-Threaded iDWT
 For 1D signal split into even $x_{2k}$ and odd $x_{2k+1}$ samples with boundary replication:
 $$
 d_k = x_{2k+1} - \frac{1}{2}(x_{2k} + x_{2k+2}), \qquad s_k = x_{2k} + \frac{1}{4}(d_{k-1} + d_k)
 $$
-Exact inverse:
-$$
-x_{2k} = s_k - \frac{1}{4}(d_{k-1} + d_k), \qquad x_{2k+1} = d_k + \frac{1}{2}(x_{2k} + x_{2k+2})
-$$
-Applying horizontal then vertical lifting produces Level-1 subbands $(LL_1, LH_1, HL_1, HH_1) \in \mathbb{R}^{3 \times H_p/2 \times W_p/2}$; applying $\Psi$ again to $LL_1$ yields Level-2 subbands $(LL_2, LH_2, HL_2, HH_2) \in \mathbb{R}^{3 \times H_p/4 \times W_p/4}$, concatenated into the neural base input $B_t \in \mathbb{R}^{12 \times H_p/4 \times W_p/4}$.
+(and exact integer-to-integer 10-bit form $d_k = x_{2k+1} - \lfloor(x_{2k} + x_{2k+2})/2\rfloor$, $s_k = x_{2k} + \lfloor(d_{k-1} + d_k + 2)/4\rfloor$). Two separable levels yield Level-1 subbands $(LL_1, LH_1, HL_1, HH_1) \in \mathbb{R}^{3 \times H_p/2 \times W_p/2}$ and Level-2 base subbands concatenated into $B_t \in \mathbb{R}^{12 \times H_p/4 \times W_p/4}$. In `rv1_inv_dwt_2level_v13_mt`, the 8-thread 3-row sliding-window inverse lifting kernel reads `q_detail` strictly read-only across stripe boundaries and performs the in-place DPB predictor accumulation (`q_detail += round(pred_detail / step)`) in a **separate barrier-synchronized thread-pool pass**, guaranteeing 100% deterministic multi-threaded reference reconstruction with zero stripe-boundary data races.
 
-### 2.3 Phase-Coherent 2-Scale Motion, Conditional Coding, Continuous Gain Banks & 3-Wavefront SC-ChARM
-- **64-Level Continuous Variable-Rate Gain Interpolation:** Each NAL header packs a 6-bit unsigned quality integer $q_{u6} \in [0, 63]$ ($q = q_{u6}/21.0 \in [0.0, 3.0]$) into `FrameTypeAndQ` bits `[7:2]`. Channel-wise gain vectors $(g_{\text{enc}}(q), g_{\text{dec}}(q)) \in \mathbb{R}_+^{96}$ and $(g_{v,\text{enc}}(q), g_{v,\text{dec}}(q)) \in \mathbb{R}_+^{32}$ are interpolated log-linearly between four learned anchor rows $\{0, 1, 2, 3\}$:
+### 2.3 2-Scale Motion, DCVC-TCM Temporal Feature Propagation, Semidefinite Latent RDO & 3-Wavefront SC-ChARM
+- **64-Level Continuous Variable-Rate Gain Interpolation:** Each NAL header packs $q_{u6} \in [0, 63]$ ($q = q_{u6}/21.0 \in [0.0, 3.0]$) into `FrameTypeAndQ[7:2]`, interpolating channel-wise gain vectors $(g_{\text{enc}}(q), g_{\text{dec}}(q)) \in \mathbb{R}_+^{96}$ and $(g_{v,\text{enc}}(q), g_{v,\text{dec}}(q)) \in \mathbb{R}_+^{32}$ log-linearly across 4 learned anchor rows.
+- **2-Scale Wavelet Motion & Zero-Decoder-Param `DCVC-TCM` Feature Propagation (P-frames):**
+  Stage 1 of $m_s(\hat{v}_t \odot g_{v,\text{dec}}(q))$ emits raw $H_p/16$ temporal entropy features $C_{\text{temp},0} \in \mathbb{R}^{48 \times H_p/16 \times W_p/16}$; Stage 2 synthesizes half-res flow $\hat{f}_t$, confidence gate $\hat{\alpha}_t$, and motion context $M_{\text{ctx}}$. From the causal reference frame's Stage-1 synthesis activation ($64\text{ ch}$ at $H_p/8 \times W_p/8$), RV1 v1.6 caches the leading $24$ channels $\hat{F}_{\text{ref}} \in \mathbb{R}^{24 \times H_p/8 \times W_p/8}$ (`0` new parameters added to `LightweightSynthesisDecoder`), bilinearly warps $\widetilde{F}_t = \mathcal{W}_{1/2}(\hat{F}_{\text{ref}}, \frac{1}{2}\hat{f}_t)$, projects `tcm_ent_proj`($\widetilde{F}_t$) into $C_{\text{temp}}$, and injects `tcm_base_head`($\widetilde{F}_t$) into the deblurred wavelet predictor $B_{\text{pred}}$:
   $$
-  g(q) = \exp\Big((1 - w)\,L_{\lfloor q \rfloor} + w\,L_{\lfloor q \rfloor + 1}\Big), \qquad w = q - \lfloor q \rfloor
+  C_{\text{temp}} = C_{\text{temp},0} + p_{\text{tcm,ent}}(\widetilde{F}_t), \qquad B_{\text{pred}} = \hat{\alpha}_t \odot \Big(\Psi(\widetilde{LL}_{1,t}) + r_{\text{warp}}([\Psi(\widetilde{LL}_{1,t}), M_{\text{ctx}}]) + p_{\text{tcm,base}}(\widetilde{F}_t)\Big) + (1 - \hat{\alpha}_t) \odot B_{\text{gray}}
   $$
-- **2-Scale Coarse-to-Fine Inter Prediction & Temporal Entropy Context (P-frames):** A 2-scale pyramid estimates macro-motion at $H_p/16$ ($\pm 48\text{ px}$ receptive field) followed by warped residual refinement at $H_p/8$, emitting $\hat{v}_t = \lfloor m_a(LL_{1,t}, \widehat{LL}_{1,\text{ref}}) \odot g_{v,\text{enc}}(q) \rceil \in \mathbb{Z}^{32 \times H_p/32 \times W_p/32}$ (Segment 1m). Stage 1 of $m_s(\hat{v}_t \odot g_{v,\text{dec}}(q))$ emits an $H_p/16 \times W_p/16$ temporal entropy context tensor $C_{\text{temp}} \in \mathbb{R}^{48 \times H_p/16 \times W_p/16}$ at zero extra convolutional cost, while Stage 2 synthesizes half-resolution flow $\hat{f}_t$ and confidence gate $\hat{\alpha}_t$:
-  $$
-  \widetilde{LL}_{1,t} = \mathcal{W}(\widehat{LL}_{1,\text{ref}}, \hat{f}_t), \qquad B_{\text{pred}} = \hat{\alpha}_t \odot \Psi(\widetilde{LL}_{1,t}) + (1 - \hat{\alpha}_t) \odot B_{\text{gray}}
-  $$
-  On I-frames, $B_{\text{pred}} = B_{\text{gray}} = [0.5, 0, \dots, 0]$ and $C_{\text{temp}} = \mathbf{0}$.
-- **Conditional Wavelet-Feature Analysis ($g_a$):** Instead of feeding raw frame differences (which double misaligned high-contrast edge energy under fast motion or disocclusion), $g_a$ maps the 36-channel conditional stack $[B_t - B_{\text{pred}},\, B_t \odot (1 - \hat{\alpha}_t),\, B_{\text{pred}}] \mapsto r_t \odot g_{\text{enc}}(q) \in \mathbb{R}^{96 \times H_p/16 \times W_p/16}$.
-- **Centered Hyperprior & 3-Wavefront Dual-Slice Spatial-Channel Context (`SC-ChARM`):**
-  $$
-  \bar{z}_t = \lfloor h_a(r_t^{\text{scaled}}) - \mu_z \rceil \in \mathbb{Z}^{64 \times H_p/64 \times W_p/64}, \quad \Phi_t = h_s(\bar{z}_t + \mu_z), \quad \Psi_t = f_{\text{prior}}([\Phi_t, C_{\text{temp}}])
-  $$
-  Splitting $C = 96$ into Slice A ($r_A \in \mathbb{R}^{48}$) and Slice B ($r_B \in \mathbb{R}^{48}$) with checkerboard masks $M_{\text{even}}, M_{\text{odd}}$:
-  1. **Wavefront 1 (25% — Slice A Even):** $(\mu_{A,1}, \sigma_{A,1}) = f_{\text{wf1}}(\Phi_t)$ (decoupled from $C_{\text{temp}}$ so Wavefront 1 CPU rANS overlaps GPU `motion.decode` 100%).
-  2. **Wavefront 2 (50% — Slice A Odd + Slice B Even, fused):** Conditioned on $\hat{r}_{A,\text{even}}$ ($5\times 5$ depthwise spatial neighbors for $A_{\text{odd}}$; co-located $3\times 3$ cross-slice features for $B_{\text{even}}$) and $\Psi_t$, decoded in a **single** 8-stripe C++ call (`parity = 2`) directly into FP16.
-  3. **Wavefront 3 (25% — Slice B Odd):** Conditioned on full $\hat{r}_A$ (even + odd), $5\times 5$ spatial neighbors of $\hat{r}_{B,\text{even}}$, and $\Psi_t$ (Segment 1b).
-- **Lightweight Synthesis ($g_s$, 71,824 params) & Cross-Band Detail Prior ($g_d$, 1,428 params):** Reconstructs $\hat{B}_t = B_{\text{pred}} + g_s(\hat{r}_t^{\text{scaled}} \odot g_{\text{dec}}(q))$, synthesizes the continuous Level-1 luma detail prior $\hat{D}_{\text{base}} = g_d(\hat{B}_t) \in \mathbb{R}^{3 \times H_p/2 \times W_p/2}$ (active even under zero-transcode SFU Segment-3 truncation), and reconstructs $\widehat{LL}_1 = \Psi^{-1}(\widehat{LL}_2, \widehat{LH}_2, \widehat{HL}_2, \widehat{HH}_2)$.
-- **Encoder-Only Closed-Form Bayesian RDOQ:** Rather than greedy rounding, the v1.5 encoder selects integer symbols $k^* \in \{0, k_{\text{trunc}}, k_{\text{round}}\}$ minimizing $J(k) = -\log_2 P(k \mid 0, \sigma_{\text{idx}}) + \Lambda(q)\,g_{\text{dec}}^2 (\delta - k)^2$ sequentially across `SC-ChARM` wavefronts, motion $\hat{v}_t$, and hyperprior $\bar{z}_t$, coupled with a vectorized $8\times8$ zero-tile RDO gate on Segment-3 luma detail residuals.
+- **Encoder-Only Semidefinite Latent RDO & Closed-Form Bayesian RDOQ:** On top of closed-form Bayesian RDOQ over $\{0, k_{\text{trunc}}, k_{\text{round}}\}$, the v1.6 encoder optionally runs $K$ iterations (`--preset balanced` $K=2$, `--preset slow` $K=5$) of **Semidefinite Latent RDO** (`optimize_latents_rdo`), backpropagating analytical Gaussian differential rate + `CrossBandDetailPredictor` Segment-3 softplus bit cost + full-resolution RGB distortion with respect to $(r_t^{\text{scaled}}, \bar{z}_t)$ while freezing all network weights and monotonically retaining $\arg\min_{0 \le k \le K} J_k$ (`0` decoder parameters, `0.00 ms` decode latency, `0` header bits).
+- **3-Wavefront Dual-Slice `SC-ChARM` & Synthesis Stack (`71,824 + 1,428 = 73,252` params):** Wavefront 1 ($25\%$, $A_{\text{even}}$ from $\Phi_t$), Wavefront 2 ($50\%$, fused $A_{\text{odd}} + B_{\text{even}}$ from $\hat{r}_{A,\text{even}}, \Psi_t$), and Wavefront 3 ($25\%$, $B_{\text{odd}}$ from $\hat{r}_A, \hat{r}_{B,\text{even}}, \Psi_t$) feed `LightweightSynthesisDecoder` ($71,824$ params) and `CrossBandDetailPredictor` ($1,428$ params). All float-to-index rANS scale lookups (`splitMuAndSigma`) use IEEE-754 single-precision `float32` (`Math.fround` in JS, `f32` in WGSL/C++/PyTorch) for cross-platform bit-exactness.
 
-### 2.4 `4:2:0` Wavelet Luma Detail, 4-Way Prior/Warp Prediction, `8×8` Zero-Tile rANS & Full-GOP Merkle STC
-Because `LL1` ($H_p/2 \times W_p/2$) already carries full `4:2:0`-equivalent half-resolution $(C_b, C_r)$ chroma via biorthogonal 5/3 lifting, RV1 v1.5 codes only the 3 luma Level-1 high-frequency subbands $(LH_{1,Y}, HL_{1,Y}, HH_{1,Y}) \in \mathbb{R}^{3 \times H_p/2 \times W_p/2}$ with step $\Delta_1$ ($1.35\Delta_1$ on $HH_{1,Y}$) and 4-way adaptive prediction signaled via `(DETAIL_INTER, DETAIL_FLOW_WARP)`:
-- `(0, 0)` **`intra_base_prior`**: residual against neural cross-band prior $\hat{D}_{\text{base}} = g_d(\hat{B}_t)$.
-- `(1, 0)` **`inter_static`**: integer delta against causal reference DPB subband $\hat{Q}_{\text{ref}}$.
-- `(1, 1)` **`inter_ycbcr_warp`**: residual against luma flow-warped 1-level 5/3 lifting predictor $\hat{D}_{\text{warp}}$.
-- `(0, 1)` **`inter_fused_prior_warp`**: residual against convex combination $0.35\hat{D}_{\text{base}} + 0.65\hat{D}_{\text{warp}}$.
-
-Segment 3 (`0xD2` format) partitions each subband into `8×8` tiles across 4 parallel stripes:
-1. An `8×8` **zero-tile bitmap** skips all-zero background/sky tiles in `< 0.05` bits/tile via 14-bit Bernoulli rANS.
-2. Active tiles classify each pixel into **4 causal magnitude contexts** using orientation-weighted neighbor energy $E = w_L |\hat{w}_{y, x-1}| + w_T |\hat{w}_{y-1, x}| + |\hat{w}_{y-1, x-1}|$ ($(w_L, w_T) = (2, 1)$ on horizontal edges $LH_{1,Y}$, $(1, 2)$ on vertical edges $HL_{1,Y}$, $(1, 1)$ on $HH_{1,Y}$) and encode via **sign-symmetric** ($f(-m) = f(+m)$) 14-bit empirical rANS so keyed per-tile sign encryption preserves exact compressed byte lengths.
-
-On keyframes, **Wet-Paper Viterbi Syndrome-Trellis Coding** ($h=7$, 128 states) embeds the 3,309-byte `ML-DSA-65` signature into quantized $(LH_{1,Y}, HL_{1,Y})$ wire residual LSBs before rANS serialization; on P-frames, it embeds a 32-byte `SHAKE-256` Causal-DAG Merkle tag (`RV1_MERKLE_DAG_V1_5|...`), recoverable blindly via $\mathbf{m} = \mathbf{H}\mathbf{c}^* \pmod 2$ across all 4 detail prediction modes.
+### 2.4 Pure `SHAKE-256` Domain-Separated Selective Cipher Specification
+Given 32-byte encryption subkey $K_{\text{enc}}$, 64-bit `frame_nonce = (gop_id << 32) | frame_idx`, and 32-bit `frame_id`:
+1. **Hyperprior Bijection (`|RV1_Z_FY_V16|`):** For each hyperprior channel $c \in [0, 63]$ of size $N = (H_p/64)(W_p/64)$, squeeze $4(N-1) + \lceil N/8 \rceil$ bytes from $\text{SHAKE256}(K_{\text{enc}} \,\|\, \texttt{"|RV1\_Z\_FY\_V16|"} \,\|\, \text{LE32}(\text{frame\_id}) \,\|\, \text{LE16}(c))$. Draw unbiased 32-bit Lemire fixed-point swaps $j = (\text{LE32}(\text{ks}_{4k}) \cdot (i + 1)) \gg 32$ for $i = N-1 \dots 1$, and apply packed sign bits from the trailing $\lceil N/8 \rceil$ bytes.
+2. **Base Wavefront Sign Mask (`|RV1_SIGN_V16|`):** For each stripe $s \in [0, 7]$ and parity pass (`0` for WF1, `2`/`3` for WF2, `1` with `frame_nonce ^ 0x5746335F52563134` for WF3), squeeze $\lceil M_s / 8 \rceil$ sign-mask bytes from $\text{SHAKE256}(K_{\text{enc}} \,\|\, \texttt{"|RV1\_SIGN\_V16|"} \,\|\, \text{LE64}(\text{nonce}) \,\|\, \text{LE32}(s) \,\|\, \text{LE32}(\text{pass}))$ and flip signs of all nonzero residual symbols.
+3. **Active `8×8` Detail Tile Sign Mask (`|RV1_TILE_V16|`):** For each nonzero `8×8` tile $(c, ty, tx)$ in Segment 3 (`0xD2`), squeeze an 8-byte (64-bit) mask from $\text{SHAKE256}(K_{\text{enc}} \,\|\, \texttt{"|RV1\_TILE\_V16|"} \,\|\, \text{LE64}(\text{frame\_nonce}) \,\|\, \text{LE32}((c \ll 24) \mid (ty \ll 12) \mid tx))$.
 
 ---
 
-## 3. Binary Wire Format (`.rv1` v1.5 NAL Unit & `RV1V` Stream Container)
+## 3. Binary Wire Format (`.rv1` v1.6 NAL Unit & `RV1V` Stream Container)
 
 All multi-byte integers are little-endian unless explicitly noted (Magic is big-endian ASCII `RV1\0`).
 
@@ -105,19 +86,13 @@ All multi-byte integers are little-endian unless explicitly noted (Magic is big-
 |  [12..15] Len_Base_WF3   : uint32 (Wavefront 3 Slice B Odd length)    |
 |  [16..19] Len_Detail_L1  : uint32 (Segment 3 0xD2 4:2:0 detail bytes) |
 +-----------------------------------------------------------------------+
-| Segment 0  : Fisher-Yates Encrypted Centered Hyperprior rANS (64 ch)  |
+| Segment 0  : SHAKE-256 Fisher-Yates Encrypted Hyperprior rANS (64 ch) |
 | Segment 1m : 2-Scale Latent Motion rANS Stream (v_hat, if P-frame)    |
 | Segment 1a : SC-ChARM Wavefront 1 (A_even) + Wavefront 2 (A_odd+B_ev) |
-| Segment 1b : SC-ChARM Wavefront 3 (B_odd, 96-ch sign-masked)          |
+| Segment 1b : SC-ChARM Wavefront 3 (B_odd, SHAKE-256 sign-masked)      |
 | Segment 3  : 0xD2 4:2:0 Luma Detail 8x8-Tile 4-Ctx rANS + Wet STC     |
 +-----------------------------------------------------------------------+
 ```
 
-### Zero-Transcode SFU Truncation Rule
-To downgrade an 8K RV1 packet to 4K (or 4K to 1080p) at a Selective Forwarding Unit without entropy decoding or GPU compute:
-1. Clear `Flags.HAS_DETAIL` (bit 2), `Flags.HAS_STC` (bit 3), `Flags.DETAIL_INTER` (bit 4), and `Flags.DETAIL_FLOW_WARP` (bit 5), preserving the 2-bit version field (`3`) in `bits[7:6]`.
-2. Set `STCPayloadLen = 0` and `Len_Detail_L1 = 0`.
-3. Truncate the final `Len_Detail_L1` bytes (Segment 3). Because the `RV1_PROVENANCE_V1_4|` SHA3-256 digest covers header geometry, `FrameTypeAndQ`, the GOP anchor digest, and Segments `0, 1m, 1a, 1b`, base stream integrity remains unchanged under SFU truncation, while the receiver's `CrossBandDetailPredictor` $g_d(\hat{B}_t)$ automatically synthesizes high-frequency luma edges from the base subbands.
-
-### Seekable Multi-Frame `RV1V` Stream Container Layout (v1.5)
-Multi-frame `.rv1` video files begin with magic `RV1V` (`0x52 0x56 0x31 0x56`), a 28-byte stream header (`<4sBBHHHHHI B3s HH`: magic, container version `1`, container flags, `gop_size`, `width`, `height`, `fps_num`, `fps_den`, `num_frames`, `default_q_u6`, `dsa_pk_len`, `meta_json_len`), optional embedded 1,952-byte FIPS-204 `ML-DSA-65` public key and UTF-8 JSON metadata, an O(1) random-access Frame Index Table (`num_frames × 16` bytes `<IIHHBBH`: `offset_u32`, `length_u32`, `gop_id`, `frame_idx`, `ref_idx_u8`, `flags_and_type`, `q_milli`), and concatenated `RV1\0` NAL units in causal decode order.
+### Seekable Multi-Frame `RV1V` Stream Container, 10-Bit HDR Flags & HTTP `206` Range Streaming (v1.6)
+Multi-frame `.rv1` files begin with magic `RV1V` (`0x52 0x56 0x31 0x56`), a 28-byte stream header (`<4sBBHHHHHI B3s HH`), optional embedded `1,952`-byte FIPS-204 `ML-DSA-65` public key (`CONTAINER_FLAG_HAS_DSA_PK = 0x01`), optional UTF-8 JSON metadata (`CONTAINER_FLAG_HAS_METADATA = 0x02`), 10-bit sample signaling (`CONTAINER_FLAG_10BIT_HDR = 0x04`), `BT.2020-NCL` + SMPTE ST 2084 PQ HDR color signaling (`CONTAINER_FLAG_BT2020_PQ = 0x08`), an `O(1)` Frame Index Table (`num_frames × 16` bytes `<IIHHBBH`), and concatenated `RV1\0` NAL units. Both `python/rv1_cli.py` (`--start-frame`, `--end-frame`) and the browser WebGPU player (`decodeUrlRangeStream` in `runtime/webgpu/rv1_player.js`) support `O(1)` GOP seeking and HTTP `206 Partial Content` `Range` streaming by fetching the leading header/index bytes followed only by the required GOP byte range.

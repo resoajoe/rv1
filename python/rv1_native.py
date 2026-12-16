@@ -126,6 +126,7 @@ _lib.rv1_stc_gather_lsb_fast.argtypes = [
     ctypes.POINTER(ctypes.c_int32),
     ctypes.c_int32,
     ctypes.c_uint64,
+    ctypes.c_uint64,
     ctypes.c_int32,
     ctypes.POINTER(ctypes.c_uint8),
 ]
@@ -563,13 +564,14 @@ def stc_extract_h7_native(stego_bits: np.ndarray, num_msg_bits: int, w: int, h_c
     return out
 
 
-def stc_gather_lsb_native(coeffs_flat: np.ndarray, seed: int, use_n: int) -> np.ndarray:
+def stc_gather_lsb_native(coeffs_flat: np.ndarray, r0: int, r1: int, use_n: int) -> np.ndarray:
     cf = np.ascontiguousarray(coeffs_flat, dtype=np.int32)
     out = np.empty(use_n, dtype=np.uint8)
     rc = _lib.rv1_stc_gather_lsb_fast(
         cf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
         int(cf.size),
-        ctypes.c_uint64(seed),
+        ctypes.c_uint64(r0),
+        ctypes.c_uint64(r1),
         int(use_n),
         out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
     )

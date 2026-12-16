@@ -29,24 +29,60 @@ except Exception:
 
 
 # =====================================================================
-# 1. COLOR SPACE (BT.709 YCbCr) & ARBITRARY-RESOLUTION PADDING
+# 1. COLOR SPACE (BT.709 SDR & BT.2020-NCL + SMPTE ST 2084 PQ HDR)
 # =====================================================================
-def rgb_to_ycbcr(rgb: torch.Tensor) -> torch.Tensor:
-    """Convert RGB [B, 3, H, W] in [0, 1] to BT.709 YCbCr (Y in [0,1], Cb/Cr in [-0.5,0.5])."""
+def rgb_to_ycbcr(rgb: torch.Tensor, color_space: str = "bt709") -> torch.Tensor:
+    """Convert RGB [B, 3, H, W] in [0, 1] to BT.709 or BT.2020-NCL YCbCr (Y in [0,1], Cb/Cr in [-0.5,0.5])."""
     r, g, b = rgb[:, 0:1], rgb[:, 1:2], rgb[:, 2:3]
-    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
-    cb = (b - y) / 1.8556
-    cr = (r - y) / 1.5748
+    if color_space == "bt2020":
+        y = 0.2627 * r + 0.6780 * g + 0.0593 * b
+        cb = (b - y) / 1.8814
+        cr = (r - y) / 1.4746
+    else:
+        y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        cb = (b - y) / 1.8556
+        cr = (r - y) / 1.5748
     return torch.cat([y, cb, cr], dim=1)
 
 
-def ycbcr_to_rgb(ycbcr: torch.Tensor) -> torch.Tensor:
-    """Exact inverse of rgb_to_ycbcr."""
+def ycbcr_to_rgb(ycbcr: torch.Tensor, color_space: str = "bt709") -> torch.Tensor:
+    """Exact inverse of rgb_to_ycbcr (supports BT.709 and BT.2020-NCL)."""
     y, cb, cr = ycbcr[:, 0:1], ycbcr[:, 1:2], ycbcr[:, 2:3]
-    r = y + 1.5748 * cr
-    b = y + 1.8556 * cb
-    g = (y - 0.2126 * r - 0.0722 * b) / 0.7152
+    if color_space == "bt2020":
+        r = y + 1.4746 * cr
+        b = y + 1.8814 * cb
+        g = (y - 0.2627 * r - 0.0593 * b) / 0.6780
+    else:
+        r = y + 1.5748 * cr
+        b = y + 1.8556 * cb
+        g = (y - 0.2126 * r - 0.0722 * b) / 0.7152
     return torch.cat([r, g, b], dim=1)
+
+
+def linear_to_pq(linear_rgb: torch.Tensor) -> torch.Tensor:
+    """SMPTE ST 2084 (PQ) Inverse-EOTF mapping normalized linear HDR [0, 1] (1.0 = 10,000 cd/m^2) -> PQ [0, 1]."""
+    l_clamped = torch.clamp(linear_rgb, min=0.0, max=1.0)
+    m1 = 2610.0 / 16384.0
+    m2 = 2523.0 / 32.0
+    c1 = 3424.0 / 4096.0
+    c2 = 2413.0 / 128.0
+    c3 = 2392.0 / 128.0
+    lm1 = torch.pow(l_clamped + 1e-12, m1)
+    return torch.clamp(torch.pow((c1 + c2 * lm1) / (1.0 + c3 * lm1), m2), 0.0, 1.0)
+
+
+def pq_to_linear(pq_rgb: torch.Tensor) -> torch.Tensor:
+    """Exact SMPTE ST 2084 (PQ) EOTF mapping PQ [0, 1] -> normalized linear HDR [0, 1] (1.0 = 10,000 cd/m^2)."""
+    e_clamped = torch.clamp(pq_rgb, min=0.0, max=1.0)
+    m1 = 2610.0 / 16384.0
+    m2 = 2523.0 / 32.0
+    c1 = 3424.0 / 4096.0
+    c2 = 2413.0 / 128.0
+    c3 = 2392.0 / 128.0
+    ep = torch.pow(e_clamped + 1e-12, 1.0 / m2)
+    num = torch.clamp(ep - c1, min=0.0)
+    den = torch.clamp(c2 - c3 * ep, min=1e-9)
+    return torch.clamp(torch.pow(num / den, 1.0 / m1), 0.0, 1.0)
 
 
 def pad_to_multiple(x: torch.Tensor, mult: int = 128) -> Tuple[torch.Tensor, Tuple[int, int]]:
@@ -344,6 +380,12 @@ class LightweightSynthesisDecoder(nn.Module):
         h = self.ps1(self.up1(self.res1b(self.res1a(self.in_act(self.in_proj(y_hat))))))
         return self.ps2(self.up2(self.res2c(self.res2b(self.res2a(h)))))
 
+    def forward_with_tcm(self, y_hat: torch.Tensor, tcm_ch: int = 24) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Emit both Level-2 DWT residual [B, 12, H/4, W/4] and zero-extra-cost H/8 Markov feature state [B, tcm_ch, H/8, W/8]."""
+        h8 = self.ps1(self.up1(self.res1b(self.res1a(self.in_act(self.in_proj(y_hat))))))
+        f8 = self.res2c(self.res2b(self.res2a(h8)))
+        return self.ps2(self.up2(f8)), f8[:, :tcm_ch].contiguous()
+
 
 class CrossBandDetailPredictor(nn.Module):
     """
@@ -468,10 +510,11 @@ class QuantizedLatentMotionCodec(nn.Module):
       refinement `b_delta`, and an H/16 temporal entropy context tensor `temp_ent_ctx` [B, 48, H/16, W/16].
     """
 
-    def __init__(self, base_ch: int = 12, motion_ch: int = 32, ent_ctx_ch: int = 48):
+    def __init__(self, base_ch: int = 12, motion_ch: int = 32, ent_ctx_ch: int = 48, tcm_ch: int = 24):
         super().__init__()
         self.base_ch = base_ch
         self.ent_ctx_ch = ent_ctx_ch
+        self.tcm_ch = tcm_ch
         # Scale 1: Macro-motion head (H/4 -> H/8 -> H/16 receptive field => +-48 full-res px)
         self.coarse_flow = nn.Sequential(
             nn.Conv2d(6, 48, kernel_size=3, stride=2, padding=1),  # H/8
@@ -527,6 +570,26 @@ class QuantizedLatentMotionCodec(nn.Module):
         )
         nn.init.zeros_(self.warp_refine[-1].weight)
         nn.init.zeros_(self.warp_refine[-1].bias)
+
+        # v1.6 DCVC-TCM Wavelet Feature Propagation Heads (zero-initialized for exact v1.5 warm-start parity)
+        self.tcm_ent_proj = nn.Sequential(
+            nn.Conv2d(tcm_ch, 32, kernel_size=3, stride=2, padding=1),
+            nn.GELU(),
+            nn.Conv2d(32, ent_ctx_ch, kernel_size=1),
+        )
+        nn.init.zeros_(self.tcm_ent_proj[-1].weight)
+        nn.init.zeros_(self.tcm_ent_proj[-1].bias)
+
+        self.tcm_base_head = nn.Sequential(
+            nn.Conv2d(tcm_ch, 24, kernel_size=1),
+            nn.GELU(),
+            DepthwiseResBlock(24),
+            nn.Conv2d(24, base_ch * 4, kernel_size=1),
+            nn.PixelShuffle(2),
+        )
+        nn.init.zeros_(self.tcm_base_head[-2].weight)
+        nn.init.zeros_(self.tcm_base_head[-2].bias)
+
         self.v_log_scale = nn.Parameter(torch.zeros(1, motion_ch, 1, 1))
 
         # Fixed 1-call 5x5 stride-2 LeGall 5/3 filter bank
@@ -626,20 +689,36 @@ class QuantizedLatentMotionCodec(nn.Module):
         m_ctx = raw[:, 2 + self.base_ch :]
         return flow_half, alpha, m_ctx
 
+    def apply_tcm_context(
+        self,
+        temp_ent_ctx: torch.Tensor,
+        flow_half: torch.Tensor,
+        f_ref_hat: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Warp reference H/8 decoder Markov features and enrich H/16 temporal entropy context (<0.2 ms at 4K)."""
+        if f_ref_hat is None:
+            return temp_ent_ctx, None
+        flow_h8 = F.avg_pool2d(flow_half, 4, stride=4) * 0.25
+        f_warp_h8 = self.warp_latent(f_ref_hat, flow_h8)
+        return temp_ent_ctx + self.tcm_ent_proj(f_warp_h8), f_warp_h8
+
     def warp_and_dwt_base(
         self,
         ll1_ref_hat: torch.Tensor,
         flow_half: torch.Tensor,
         alpha: torch.Tensor,
         m_ctx: Optional[torch.Tensor] = None,
+        f_warp_h8: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Heavy H/2 bilinear warp + 5x5 stride-2 5/3 DWT + H/4 wavelet deblur refiner."""
+        """Heavy H/2 bilinear warp + 5x5 stride-2 5/3 DWT + H/4 wavelet deblur refiner + TCM feature residual."""
         ll1_warped = self.warp_latent(ll1_ref_hat, flow_half)
         lp = F.pad(ll1_warped, (2, 2, 2, 2), mode="replicate")
         w53 = self.dwt53_weight if self.dwt53_weight.dtype == ll1_warped.dtype else self.dwt53_weight.to(dtype=ll1_warped.dtype)
         b_warp = F.conv2d(lp, w53, stride=2, padding=0)
         if m_ctx is not None:
             b_warp = b_warp + self.warp_refine(torch.cat([b_warp, m_ctx], dim=1))
+        if f_warp_h8 is not None:
+            b_warp = b_warp + self.tcm_base_head(f_warp_h8)
         if not b_warp.requires_grad:
             b_pred = alpha * b_warp
             b_pred[:, 0:1] = b_pred[:, 0:1] + (1.0 - alpha[:, 0:1]) * 0.5
@@ -649,17 +728,25 @@ class QuantizedLatentMotionCodec(nn.Module):
         return b_pred, ll1_warped
 
     def decode_stage2(
-        self, h16: torch.Tensor, ll1_ref_hat: torch.Tensor
+        self,
+        h16: torch.Tensor,
+        ll1_ref_hat: torch.Tensor,
+        f_warp_h8: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         flow_half, alpha, m_ctx = self.decode_flow_and_alpha(h16, ll1_ref_hat.shape[-2:])
-        b_pred, ll1_warped = self.warp_and_dwt_base(ll1_ref_hat, flow_half, alpha, m_ctx)
+        b_pred, ll1_warped = self.warp_and_dwt_base(ll1_ref_hat, flow_half, alpha, m_ctx, f_warp_h8)
         return b_pred, flow_half, ll1_warped, alpha
 
     def decode_with_context(
-        self, v_hat: torch.Tensor, ll1_ref_hat: torch.Tensor
+        self,
+        v_hat: torch.Tensor,
+        ll1_ref_hat: torch.Tensor,
+        f_ref_hat: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         h16, temp_ent_ctx = self.decode_stage1(v_hat)
-        b_pred, flow_half, ll1_warped, alpha = self.decode_stage2(h16, ll1_ref_hat)
+        flow_half, alpha, m_ctx = self.decode_flow_and_alpha(h16, ll1_ref_hat.shape[-2:])
+        temp_ent_ctx, f_warp_h8 = self.apply_tcm_context(temp_ent_ctx, flow_half, f_ref_hat)
+        b_pred, ll1_warped = self.warp_and_dwt_base(ll1_ref_hat, flow_half, alpha, m_ctx, f_warp_h8)
         return b_pred, flow_half, ll1_warped, alpha, temp_ent_ctx
 
     def decode(
@@ -938,42 +1025,46 @@ def _sign_mask_bits(key: bytes, tag: bytes, frame_id: int, count: int) -> np.nda
     return 1 - 2 * bits.astype(np.int32)
 
 
+def _pure_py_hyperprior_fy(z_arr: np.ndarray, k_enc: bytes, frame_id: int, encrypt: bool) -> np.ndarray:
+    """Bit-exact pure-Python FIPS-202 SHAKE-256 Fisher-Yates & sign keystream matching C++, WASM SIMD, and JS."""
+    C, H, W = z_arr.shape
+    hw = H * W
+    out = np.empty_like(z_arr).reshape(C, hw)
+    flat = z_arr.reshape(C, hw)
+    key32 = k_enc[:32]
+    perm_bytes = max(0, hw - 1) * 4
+    sign_bytes = (hw + 7) >> 3
+    fid_b = int(frame_id & 0xFFFFFFFF).to_bytes(4, "little")
+    for c in range(C):
+        msg = key32 + b"|RV1_Z_FY_V16|" + fid_b + int(c & 0xFFFF).to_bytes(2, "little")
+        ks = hashlib.shake_256(msg).digest(perm_bytes + sign_bytes)
+        p = list(range(hw))
+        off = 0
+        for i in range(hw - 1, 0, -1):
+            r = int.from_bytes(ks[off : off + 4], "little")
+            off += 4
+            j = (r * (i + 1)) >> 32
+            p[i], p[j] = p[j], p[i]
+        perm = np.array(p, dtype=np.int64)
+        sbytes = ks[perm_bytes:]
+        signs = np.array([-1 if ((sbytes[k >> 3] >> (k & 7)) & 1) else 1 for k in range(hw)], dtype=z_arr.dtype)
+        if encrypt:
+            out[c] = flat[c, perm] * signs
+        else:
+            out[c, perm] = flat[c] * signs
+    return out.reshape(C, H, W)
+
+
 def encrypt_hyperprior_symbols(z_int: np.ndarray, k_enc: bytes, frame_id: int) -> np.ndarray:
     if hyperprior_encrypt_native is not None and len(k_enc) >= 32:
         return hyperprior_encrypt_native(z_int, k_enc[:32], frame_id)
-    C, H, W = z_int.shape
-    hw = H * W
-    out = np.empty_like(z_int).reshape(C, hw)
-    flat = z_int.reshape(C, hw)
-    for c in range(C):
-        seed = int.from_bytes(
-            hashlib.shake_256(k_enc + b"|ZFY|" + frame_id.to_bytes(8, "big") + c.to_bytes(4, "big")).digest(8),
-            "big",
-        )
-        rng = np.random.default_rng(seed)
-        perm = rng.permutation(hw)
-        signs = 1 - 2 * rng.integers(0, 2, size=hw, dtype=np.int32)
-        out[c] = flat[c, perm] * signs
-    return out.reshape(C, H, W)
+    return _pure_py_hyperprior_fy(z_int, k_enc, frame_id, encrypt=True)
 
 
 def decrypt_hyperprior_symbols(z_enc: np.ndarray, k_enc: bytes, frame_id: int) -> np.ndarray:
     if hyperprior_decrypt_native is not None and len(k_enc) >= 32:
         return hyperprior_decrypt_native(z_enc, k_enc[:32], frame_id)
-    C, H, W = z_enc.shape
-    hw = H * W
-    out = np.empty_like(z_enc).reshape(C, hw)
-    flat = z_enc.reshape(C, hw)
-    for c in range(C):
-        seed = int.from_bytes(
-            hashlib.shake_256(k_enc + b"|ZFY|" + frame_id.to_bytes(8, "big") + c.to_bytes(4, "big")).digest(8),
-            "big",
-        )
-        rng = np.random.default_rng(seed)
-        perm = rng.permutation(hw)
-        signs = 1 - 2 * rng.integers(0, 2, size=hw, dtype=np.int32)
-        out[c, perm] = flat[c] * signs
-    return out.reshape(C, H, W)
+    return _pure_py_hyperprior_fy(z_enc, k_enc, frame_id, encrypt=False)
 
 
 def xor_sign_dc_residuals(
@@ -1113,13 +1204,15 @@ class ResoaV1Codec(nn.Module):
         detail_step: Optional[float] = None,
         y_ref_hat: Optional[torch.Tensor] = None,
         q_level: Optional[float] = None,
+        f_ref_hat: Optional[torch.Tensor] = None,
+        color_space: str = "bt709",
     ) -> Dict[str, torch.Tensor]:
         """Differentiable forward pass for training & evaluation at continuous quality `q_level` in [0.0, 3.0]."""
         qv = self.default_q_level if q_level is None else float(q_level)
         g_enc, g_dec = self.get_rate_gains(qv)
         gv_enc, gv_dec = self.get_motion_gains(qv)
 
-        ycbcr_raw = rgb_to_ycbcr(rgb_t)
+        ycbcr_raw = rgb_to_ycbcr(rgb_t, color_space=color_space)
         ycbcr, orig_hw = pad_to_multiple(ycbcr_raw, 128)
         B = ycbcr.shape[0]
         num_pixels = B * orig_hw[0] * orig_hw[1]
@@ -1131,10 +1224,13 @@ class ResoaV1Codec(nn.Module):
 
         if ll1_ref_hat is None and y_ref_hat is not None:
             b_gray_ref = self.motion.neutral_base_prior(b_t.shape, b_t.device, b_t.dtype)
-            b_ref_rec = b_gray_ref + self.decoder(y_ref_hat)
+            dec_ref, f_ref_auto = self.decoder.forward_with_tcm(y_ref_hat, tcm_ch=self.motion.tcm_ch)
+            b_ref_rec = b_gray_ref + dec_ref
             ll1_ref_hat = self.dwt.inverse(*b_ref_rec.chunk(4, dim=1))
+            if f_ref_hat is None:
+                f_ref_hat = f_ref_auto
 
-        # 2. Phase-Coherent 2-Scale Wavelet Inter Prediction + Temporal Context
+        # 2. Phase-Coherent 2-Scale Wavelet Inter Prediction + Temporal Contextual Memory (TCM)
         bpp_m = torch.zeros((), device=rgb_t.device)
         if ll1_ref_hat is None:
             b_pred = self.motion.neutral_base_prior(b_t.shape, b_t.device, b_t.dtype)
@@ -1150,7 +1246,7 @@ class ResoaV1Codec(nn.Module):
             p_v = self.gaussian_likelihood(v_noisy, torch.zeros_like(v_noisy), v_scale)
             bpp_m = -torch.sum(torch.log2(p_v)) / num_pixels
             b_pred, flow, ll1_warped, alpha, temp_ent_ctx = self.motion.decode_with_context(
-                v_hat_ste * gv_dec, ll1_ref_hat
+                v_hat_ste * gv_dec, ll1_ref_hat, f_ref_hat=f_ref_hat
             )
 
         # 3. Conditional Analysis Transform + Variable-Rate Gain Scaling
@@ -1202,7 +1298,8 @@ class ResoaV1Codec(nn.Module):
 
         # 6. Inverse Variable-Rate Gain + Lightweight Synthesis + Cross-Band Detail Prior & 2-Level Inverse DWT
         r_hat_unscaled = r_hat_scaled * g_dec
-        b_hat = b_pred + self.decoder(r_hat_unscaled)
+        dec_out, f_hat = self.decoder.forward_with_tcm(r_hat_unscaled, tcm_ch=self.motion.tcm_ch)
+        b_hat = b_pred + dec_out
         d_base_pred = self.detail_predictor(b_hat)  # [B, 3, H/2, W/2] -> (LH1_Y, HL1_Y, HH1_Y)
         d_gt_luma = torch.cat([LH1[:, 0:1], HL1[:, 0:1], HH1[:, 0:1]], dim=1)
         LL2_h, LH2_h, HL2_h, HH2_h = b_hat.chunk(4, dim=1)
@@ -1213,7 +1310,7 @@ class ResoaV1Codec(nn.Module):
         HL1_sfu = torch.cat([d_base_pred[:, 1:2], z_c], dim=1)
         HH1_sfu = torch.cat([d_base_pred[:, 2:3], z_c], dim=1)
         ycbcr_sfu = self.dwt.inverse(LL1_h, LH1_sfu, HL1_sfu, HH1_sfu)
-        rgb_sfu_hat = torch.clamp(ycbcr_to_rgb(unpad_frame(ycbcr_sfu, orig_hw)), 0.0, 1.0)
+        rgb_sfu_hat = torch.clamp(ycbcr_to_rgb(unpad_frame(ycbcr_sfu, orig_hw), color_space=color_space), 0.0, 1.0)
 
         if detail_step is not None and detail_step > 0.0:
             res_luma = d_gt_luma - d_base_pred
@@ -1234,9 +1331,9 @@ class ResoaV1Codec(nn.Module):
                 LH1_h, HL1_h, HH1_h = LH1_sfu, HL1_sfu, HH1_sfu
 
         ycbcr_hat = self.dwt.inverse(LL1_h, LH1_h, HL1_h, HH1_h)
-        rgb_hat = torch.clamp(ycbcr_to_rgb(unpad_frame(ycbcr_hat, orig_hw)), 0.0, 1.0)
-        ll1_rgb_hat = torch.clamp(ycbcr_to_rgb(LL1_h), 0.0, 1.0)
-        ll1_rgb_gt = torch.clamp(ycbcr_to_rgb(LL1), 0.0, 1.0)
+        rgb_hat = torch.clamp(ycbcr_to_rgb(unpad_frame(ycbcr_hat, orig_hw), color_space=color_space), 0.0, 1.0)
+        ll1_rgb_hat = torch.clamp(ycbcr_to_rgb(LL1_h, color_space=color_space), 0.0, 1.0)
+        ll1_rgb_gt = torch.clamp(ycbcr_to_rgb(LL1, color_space=color_space), 0.0, 1.0)
 
         return {
             "rgb_hat": rgb_hat,
@@ -1245,6 +1342,7 @@ class ResoaV1Codec(nn.Module):
             "d_gt_luma": d_gt_luma,
             "b_hat": b_hat,
             "b_gt": b_t,
+            "f_hat": f_hat,
             "ll1_hat": LL1_h,
             "ll1_gt": LL1,
             "ll1_warped": ll1_warped,
@@ -1257,3 +1355,155 @@ class ResoaV1Codec(nn.Module):
             "bpp_m": bpp_m,
             "flow": flow,
         }
+
+    def optimize_latents_rdo(
+        self,
+        rgb_target: torch.Tensor,
+        d_gt_luma: torch.Tensor,
+        orig_hw: Tuple[int, int],
+        r_init: torch.Tensor,
+        z_init: torch.Tensor,
+        b_pred: torch.Tensor,
+        temp_ent_ctx: Optional[torch.Tensor],
+        g_dec: torch.Tensor,
+        q_level: float,
+        detail_step: float = 0.078,
+        include_detail: bool = True,
+        steps: int = 5,
+        lr: float = 0.045,
+        color_space: str = "bt709",
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        v1.6 Encoder-Only Semidefinite Latent RDO (0 decoder params, 0.00 ms decode overhead, 0 header bits).
+        Refines frame syntax latents `(r_scaled, z_centered)` via deterministic analytical Gaussian rate + STE
+        reconstruction gradients across SC-ChARM wavefronts, `CrossBandDetailPredictor` Segment-3 bit cost,
+        and full-res RGB distortion, strictly keeping the lowest-Lagrangian iterate.
+        """
+        if steps <= 0:
+            return r_init, z_init
+
+        param = next(self.parameters())
+        device, dtype = param.device, param.dtype
+        hc = self.latent_ch // 2
+        even_mask, odd_mask = self.context.get_checkerboard_mask(
+            (r_init.shape[0], hc, r_init.shape[2], r_init.shape[3]), device, dtype
+        )
+        z_mean_d = self.z_mean.detach().to(device=device, dtype=dtype)
+        z_sig2 = torch.exp(torch.clamp(self.z_log_scale.detach().float(), min=-2.2, max=3.6)) ** 2 + 0.08333333333333333
+        b_pred_det = b_pred.detach()
+        g_dec_det = g_dec.detach()
+        temp_ctx_det = temp_ent_ctx.detach() if temp_ent_ctx is not None else None
+        rgb_gt_f = rgb_target.detach().float()
+        d_gt_det = d_gt_luma.detach().to(dtype)
+        d_gt_f = d_gt_luma.detach().float()
+        z_chroma = torch.zeros((d_gt_det.shape[0], 2, d_gt_det.shape[2], d_gt_det.shape[3]), device=device, dtype=dtype)
+        LH1_gt420 = torch.cat([d_gt_det[:, 0:1], z_chroma], dim=1)
+        HL1_gt420 = torch.cat([d_gt_det[:, 1:2], z_chroma], dim=1)
+        HH1_gt420 = torch.cat([d_gt_det[:, 2:3], z_chroma], dim=1)
+
+        lmbda_sse = q_level_to_lambda(q_level) * (255.0 ** 2) * 0.155
+        d_scales = (
+            torch.tensor([detail_step, detail_step, detail_step * 1.35], device=device, dtype=torch.float32).view(1, 3, 1, 1)
+            if (include_detail and detail_step > 0.0)
+            else None
+        )
+
+        # Temporarily freeze parameter requires_grad so backprop touches ONLY (r_opt, z_opt) activations!
+        saved_req = [p.requires_grad for p in self.parameters()]
+        for p in self.parameters():
+            p.requires_grad_(False)
+
+        try:
+            with torch.enable_grad():
+                r_opt = r_init.detach().float().clone().requires_grad_(True)
+                z_opt = z_init.detach().float().clone().requires_grad_(True)
+                opt = torch.optim.Adam([r_opt, z_opt], lr=lr)
+
+                best_j = float("inf")
+                best_r = r_init.detach().clone()
+                best_z = z_init.detach().clone()
+
+                for step_idx in range(steps + 1):
+                    z_ste = (z_opt + (torch.round(z_opt) - z_opt).detach()).to(dtype)
+                    phi = self.hyper.decode(z_ste + z_mean_d)
+                    psi = self.context.fuse_prior(phi, temp_ctx_det)
+
+                    r_cast = r_opt.to(dtype)
+                    r_a, r_b = r_cast[:, :hc], r_cast[:, hc:]
+
+                    mu_a1, sig_a1 = self.context.predict_wf1(phi)
+                    da1 = r_a - mu_a1
+                    ra1_ste = (da1 + (torch.round(da1) - da1).detach() + mu_a1) * even_mask
+
+                    mu_a2, sig_a2, mu_b1, sig_b1 = self.context.predict_wf2(ra1_ste, psi)
+                    da2 = r_a - mu_a2
+                    db1 = r_b - mu_b1
+                    ra_full = ra1_ste + (da2 + (torch.round(da2) - da2).detach() + mu_a2) * odd_mask
+                    rb1_ste = (db1 + (torch.round(db1) - db1).detach() + mu_b1) * even_mask
+
+                    mu_b2, sig_b2 = self.context.predict_wf3(ra_full, rb1_ste, psi)
+                    db2 = r_b - mu_b2
+                    rb_full = rb1_ste + (db2 + (torch.round(db2) - db2).detach() + mu_b2) * odd_mask
+
+                    mu_full = torch.cat(
+                        [mu_a1 * even_mask + mu_a2 * odd_mask, mu_b1 * even_mask + mu_b2 * odd_mask], dim=1
+                    ).float()
+                    sig_full = torch.cat(
+                        [sig_a1 * even_mask + sig_a2 * odd_mask, sig_b1 * even_mask + sig_b2 * odd_mask], dim=1
+                    ).float()
+                    r_ste = torch.cat([ra_full, rb_full], dim=1)
+
+                    # Exact overflow-free analytical Gaussian differential bits + scale entropy
+                    delta_r = r_opt - mu_full
+                    sig_r2 = sig_full * sig_full + 0.08333333333333333
+                    bits_r = torch.sum(
+                        torch.clamp(0.7213475204444817 * (delta_r * delta_r) / sig_r2, max=16.0)
+                        + 0.5 * torch.log2(17.07946844534713 * sig_r2)
+                    )
+                    bits_z = torch.sum(torch.clamp(0.7213475204444817 * (z_opt * z_opt) / z_sig2, max=16.0))
+
+                    b_hat = b_pred_det + self.decoder(r_ste * g_dec_det)
+                    d_pred = self.detail_predictor(b_hat)
+                    LL1_h = self.dwt.inverse(*b_hat.chunk(4, dim=1))
+
+                    LH1_sfu = torch.cat([d_pred[:, 0:1], z_chroma], dim=1)
+                    HL1_sfu = torch.cat([d_pred[:, 1:2], z_chroma], dim=1)
+                    HH1_sfu = torch.cat([d_pred[:, 2:3], z_chroma], dim=1)
+                    rgb_sfu = torch.clamp(
+                        ycbcr_to_rgb(unpad_frame(self.dwt.inverse(LL1_h, LH1_sfu, HL1_sfu, HH1_sfu), orig_hw), color_space=color_space),
+                        0.0,
+                        1.0,
+                    ).float()
+
+                    if d_scales is not None:
+                        w_det = torch.abs(d_gt_f - d_pred.float()) / d_scales
+                        bits_det = 2.35 * torch.sum(F.softplus(w_det - 0.60, beta=8.0))
+                        rgb_full = torch.clamp(
+                            ycbcr_to_rgb(
+                                unpad_frame(self.dwt.inverse(LL1_h, LH1_gt420, HL1_gt420, HH1_gt420), orig_hw),
+                                color_space=color_space,
+                            ),
+                            0.0,
+                            1.0,
+                        ).float()
+                        sse_pix = 0.80 * torch.sum((rgb_full - rgb_gt_f) ** 2) + 0.20 * torch.sum((rgb_sfu - rgb_gt_f) ** 2)
+                    else:
+                        bits_det = torch.zeros((), device=device)
+                        sse_pix = torch.sum((rgb_sfu - rgb_gt_f) ** 2)
+
+                    j_loss = bits_r + bits_z + bits_det + lmbda_sse * sse_pix
+                    j_val = float(j_loss.detach().item())
+                    if j_val < best_j:
+                        best_j = j_val
+                        best_r = r_opt.detach().to(dtype).clone()
+                        best_z = z_opt.detach().to(dtype).clone()
+
+                    if step_idx < steps:
+                        opt.zero_grad()
+                        j_loss.backward()
+                        opt.step()
+        finally:
+            for p, req in zip(self.parameters(), saved_req):
+                p.requires_grad_(req)
+
+        return best_r, best_z

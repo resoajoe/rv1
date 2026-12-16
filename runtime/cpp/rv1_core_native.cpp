@@ -658,28 +658,121 @@ static PersistentPool& bg_pool() {
     return pool;
 }
 
-inline void shake256_xof(const uint8_t* in, size_t in_len, uint8_t* out, size_t out_len) {
-#ifndef RV1_USE_LIBOQS
-    static EVP_MD* md = EVP_MD_fetch(nullptr, "SHAKE256", nullptr);
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    EVP_DigestInit_ex2(ctx, md, nullptr);
-    EVP_DigestUpdate(ctx, in, in_len);
-    EVP_DigestFinalXOF(ctx, out, out_len);
-    EVP_MD_CTX_free(ctx);
-#else
-    uint64_t st = 0x243F6A8885A308D3ULL;
-    for (size_t i = 0; i < in_len; ++i) st = (st ^ in[i]) * 0x9e3779b97f4a7c15ULL;
-    size_t pos = 0;
-    while (pos < out_len) {
-        uint64_t z = (st += 0x9e3779b97f4a7c15ULL);
-        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-        z ^= (z >> 31);
-        size_t take = std::min<size_t>(8, out_len - pos);
-        std::memcpy(out + pos, &z, take);
-        pos += take;
+inline uint64_t rotl64_kc(uint64_t x, uint32_t n) {
+    return (x << n) | (x >> (64u - n));
+}
+
+inline uint64_t read_u64_le_kc(const uint8_t* p) {
+    uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+inline void write_u64_le_kc(uint8_t* p, uint64_t v) {
+    std::memcpy(p, &v, 8);
+}
+
+static void keccak_f1600_native(uint64_t st[25]) {
+    static constexpr uint64_t RC[24] = {
+        0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
+        0x000000000000808bULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+        0x000000000000008aULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000aULL,
+        0x000000008000808bULL, 0x800000000000008bULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+        0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
+        0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL
+    };
+    static constexpr uint8_t ROTC[24] = {
+        1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14,
+        27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44
+    };
+    static constexpr uint8_t PILN[24] = {
+        10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4,
+        15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1
+    };
+    uint64_t bc[5];
+    for (int round = 0; round < 24; ++round) {
+        bc[0] = st[0] ^ st[5] ^ st[10] ^ st[15] ^ st[20];
+        bc[1] = st[1] ^ st[6] ^ st[11] ^ st[16] ^ st[21];
+        bc[2] = st[2] ^ st[7] ^ st[12] ^ st[17] ^ st[22];
+        bc[3] = st[3] ^ st[8] ^ st[13] ^ st[18] ^ st[23];
+        bc[4] = st[4] ^ st[9] ^ st[14] ^ st[19] ^ st[24];
+        for (int i = 0; i < 5; ++i) {
+            uint64_t t = bc[(i + 4) % 5] ^ rotl64_kc(bc[(i + 1) % 5], 1);
+            st[i] ^= t; st[i + 5] ^= t; st[i + 10] ^= t; st[i + 15] ^= t; st[i + 20] ^= t;
+        }
+        uint64_t t = st[1];
+        for (int i = 0; i < 24; ++i) {
+            int j = PILN[i];
+            uint64_t tmp = st[j];
+            st[j] = rotl64_kc(t, ROTC[i]);
+            t = tmp;
+        }
+        for (int j = 0; j < 25; j += 5) {
+            uint64_t b0 = st[j], b1 = st[j + 1], b2 = st[j + 2], b3 = st[j + 3], b4 = st[j + 4];
+            st[j]     = b0 ^ ((~b1) & b2);
+            st[j + 1] = b1 ^ ((~b2) & b3);
+            st[j + 2] = b2 ^ ((~b3) & b4);
+            st[j + 3] = b3 ^ ((~b4) & b0);
+            st[j + 4] = b4 ^ ((~b0) & b1);
+        }
+        st[0] ^= RC[round];
     }
-#endif
+}
+
+struct Shake256Sponge {
+    uint64_t st[25];
+    uint8_t  buf[136];
+    size_t   pos;
+    int      word_pos;
+
+    void init_and_absorb_short(const uint8_t* in, size_t in_len) {
+        std::memset(st, 0, sizeof(st));
+        size_t off = 0;
+        while (in_len - off >= 136) {
+            for (int i = 0; i < 17; ++i) st[i] ^= read_u64_le_kc(in + off + i * 8);
+            keccak_f1600_native(st);
+            off += 136;
+        }
+        std::memset(buf, 0, sizeof(buf));
+        if (in_len > off) std::memcpy(buf, in + off, in_len - off);
+        buf[in_len - off] ^= 0x1Fu;
+        buf[135] ^= 0x80u;
+        for (int i = 0; i < 17; ++i) st[i] ^= read_u64_le_kc(buf + i * 8);
+        keccak_f1600_native(st);
+        for (int i = 0; i < 17; ++i) write_u64_le_kc(buf + i * 8, st[i]);
+        pos = 0;
+        word_pos = 0;
+    }
+
+    inline uint64_t next_u64() {
+        if (word_pos == 17) {
+            keccak_f1600_native(st);
+            word_pos = 0;
+        }
+        return st[word_pos++];
+    }
+
+    void squeeze(uint8_t* out, size_t out_len) {
+        size_t written = 0;
+        while (written < out_len) {
+            if (pos == 136) {
+                keccak_f1600_native(st);
+                for (int i = 0; i < 17; ++i) write_u64_le_kc(buf + i * 8, st[i]);
+                pos = 0;
+            }
+            size_t avail = 136 - pos;
+            size_t take = (out_len - written < avail) ? (out_len - written) : avail;
+            std::memcpy(out + written, buf + pos, take);
+            pos += take;
+            written += take;
+        }
+    }
+};
+
+inline void shake256_xof(const uint8_t* in, size_t in_len, uint8_t* out, size_t out_len) {
+    Shake256Sponge sp;
+    sp.init_and_absorb_short(in, in_len);
+    sp.squeeze(out, out_len);
 }
 
 inline uint8_t sigma_to_idx_fast(float sigma) {
@@ -690,13 +783,6 @@ inline uint8_t sigma_to_idx_fast(float sigma) {
     if (idx < 0) return 0;
     if (idx > 63) return 63;
     return static_cast<uint8_t>(idx);
-}
-
-inline uint64_t splitmix64(uint64_t& x) {
-    uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    return z ^ (z >> 31);
 }
 
 // Symmetric magnitude-first varint: +v and -v have IDENTICAL byte lengths for every v != 0!
@@ -722,13 +808,17 @@ inline int32_t read_sym_nonzero_varint(const uint8_t*& p, const uint8_t* end) {
     int32_t mag = static_cast<int32_t>((u >> 1) + 1u);
     return (u & 1u) ? -mag : mag;
 }
-// Branchless ARM NEON + zero-cacheline-skip sign masking (eliminates ~10M 50/50 branch mispredictions/frame at 4K!)
+// Pure FIPS-202 SHAKE-256 XOF + Branchless ARM NEON sign masking (zero non-cryptographic PRNG!)
 inline void apply_stripe_sign_mask(int32_t* __restrict__ data, int32_t len, const uint8_t* __restrict__ key32, uint64_t nonce) {
-    if (!key32) return;
-    uint64_t s0, s1;
-    std::memcpy(&s0, key32, 8);
-    std::memcpy(&s1, key32 + 8, 8);
-    uint64_t state = s0 ^ (s1 * 0x9e3779b97f4a7c15ULL) ^ nonce;
+    if (!key32 || len <= 0) return;
+    uint8_t msg[54];
+    std::memcpy(msg, key32, 32);
+    std::memcpy(msg + 32, "|RV1_SIGN_V16|", 14);
+    for (int b = 0; b < 8; ++b) msg[46 + b] = static_cast<uint8_t>((nonce >> (8 * b)) & 0xFFu);
+
+    Shake256Sponge sp;
+    sp.init_and_absorb_short(msg, sizeof(msg));
+
     int32_t i = 0;
 #ifdef __ARM_NEON
     const int32x4_t bm0 = {1, 2, 4, 8};
@@ -736,7 +826,7 @@ inline void apply_stripe_sign_mask(int32_t* __restrict__ data, int32_t len, cons
     const int32x4_t bm2 = {256, 512, 1024, 2048};
     const int32x4_t bm3 = {4096, 8192, 16384, 32768};
     for (; i + 64 <= len; i += 64) {
-        uint64_t bits = splitmix64(state);
+        uint64_t bits = sp.next_u64();
         for (int k = 0; k < 4; ++k) {
             int32_t* p = data + i + k * 16;
             int32x4_t v0 = vld1q_s32(p);
@@ -758,7 +848,7 @@ inline void apply_stripe_sign_mask(int32_t* __restrict__ data, int32_t len, cons
     }
 #else
     for (; i + 64 <= len; i += 64) {
-        uint64_t bits = splitmix64(state);
+        uint64_t bits = sp.next_u64();
         for (int b = 0; b < 64; ++b) {
             int32_t m = -static_cast<int32_t>((bits >> b) & 1ULL);
             int32_t v = data[i + b];
@@ -767,7 +857,7 @@ inline void apply_stripe_sign_mask(int32_t* __restrict__ data, int32_t len, cons
     }
 #endif
     if (i < len) {
-        uint64_t bits = splitmix64(state);
+        uint64_t bits = sp.next_u64();
         for (int b = 0; i + b < len; ++b) {
             int32_t m = -static_cast<int32_t>((bits >> b) & 1ULL);
             int32_t v = data[i + b];
@@ -1392,55 +1482,53 @@ void run_hyperprior_fy_cipher(
     bool encrypt,
     int32_t* z_out
 ) {
-    uint8_t msg[48];
-    std::memcpy(msg, key32, 32);
-    std::memcpy(msg + 32, "|RV1_Z_FY|", 10);
-    for (int i = 0; i < 6; ++i) msg[42 + i] = static_cast<uint8_t>((frame_id >> (8 * i)) & 0xFFu);
-
-    std::vector<uint8_t> seeds(static_cast<size_t>(C) * 16);
-    shake256_xof(msg, sizeof(msg), seeds.data(), seeds.size());
-
     const int nt = std::min<int>(8, std::max<int>(1, C));
+    const size_t perm_bytes = static_cast<size_t>(hw > 1 ? (hw - 1) * 4 : 0);
+    const size_t sign_bytes = static_cast<size_t>((hw + 7) >> 3);
+    const size_t ks_bytes = perm_bytes + sign_bytes;
+
     main_pool().run(nt, [&](int tid) {
         int32_t c0 = (C * tid) / nt;
         int32_t c1 = (C * (tid + 1)) / nt;
         static thread_local std::vector<int32_t> p;
-        static thread_local std::vector<int8_t> sg;
-        if (static_cast<int32_t>(p.size()) < hw) {
-            p.resize(static_cast<size_t>(hw));
-            sg.resize(static_cast<size_t>(hw));
-        }
+        static thread_local std::vector<uint8_t> ks;
+        if (static_cast<int32_t>(p.size()) < hw) p.resize(static_cast<size_t>(hw));
+        if (ks.size() < ks_bytes) ks.resize(ks_bytes);
+
+        uint8_t msg[52];
+        std::memcpy(msg, key32, 32);
+        std::memcpy(msg + 32, "|RV1_Z_FY_V16|", 14);
+        uint32_t fid32 = static_cast<uint32_t>(frame_id & 0xFFFFFFFFULL);
+        for (int b = 0; b < 4; ++b) msg[46 + b] = static_cast<uint8_t>((fid32 >> (8 * b)) & 0xFFu);
+
         for (int32_t c = c0; c < c1; ++c) {
-            uint64_t s0, s1;
-            std::memcpy(&s0, seeds.data() + c * 16, 8);
-            std::memcpy(&s1, seeds.data() + c * 16 + 8, 8);
-            uint64_t st = s0 ^ (s1 * 0x9e3779b97f4a7c15ULL);
+            msg[50] = static_cast<uint8_t>(c & 0xFF);
+            msg[51] = static_cast<uint8_t>((c >> 8) & 0xFF);
+            shake256_xof(msg, sizeof(msg), ks.data(), ks_bytes);
 
             for (int32_t i = 0; i < hw; ++i) p[static_cast<size_t>(i)] = i;
+            size_t off = 0;
             for (int32_t i = hw - 1; i > 0; --i) {
-                uint32_t r = static_cast<uint32_t>(splitmix64(st));
+                uint32_t r = static_cast<uint32_t>(ks[off]) |
+                             (static_cast<uint32_t>(ks[off + 1]) << 8) |
+                             (static_cast<uint32_t>(ks[off + 2]) << 16) |
+                             (static_cast<uint32_t>(ks[off + 3]) << 24);
+                off += 4;
                 int32_t j = static_cast<int32_t>((static_cast<uint64_t>(r) * static_cast<uint64_t>(i + 1)) >> 32);
                 std::swap(p[static_cast<size_t>(i)], p[static_cast<size_t>(j)]);
             }
-            int32_t i = 0;
-            for (; i + 64 <= hw; i += 64) {
-                uint64_t bits = splitmix64(st);
-                for (int b = 0; b < 64; ++b) sg[static_cast<size_t>(i + b)] = ((bits >> b) & 1ULL) ? -1 : 1;
-            }
-            if (i < hw) {
-                uint64_t bits = splitmix64(st);
-                for (int b = 0; i + b < hw; ++b) sg[static_cast<size_t>(i + b)] = ((bits >> b) & 1ULL) ? -1 : 1;
-            }
-
+            const uint8_t* sbytes = ks.data() + perm_bytes;
             const int32_t* in_c = z_in + c * hw;
             int32_t* out_c = z_out + c * hw;
             if (encrypt) {
                 for (int32_t k = 0; k < hw; ++k) {
-                    out_c[k] = in_c[p[static_cast<size_t>(k)]] * static_cast<int32_t>(sg[static_cast<size_t>(k)]);
+                    int32_t sg = ((sbytes[k >> 3] >> (k & 7)) & 1u) ? -1 : 1;
+                    out_c[k] = in_c[p[static_cast<size_t>(k)]] * sg;
                 }
             } else {
                 for (int32_t k = 0; k < hw; ++k) {
-                    out_c[p[static_cast<size_t>(k)]] = in_c[k] * static_cast<int32_t>(sg[static_cast<size_t>(k)]);
+                    int32_t sg = ((sbytes[k >> 3] >> (k & 7)) & 1u) ? -1 : 1;
+                    out_c[p[static_cast<size_t>(k)]] = in_c[k] * sg;
                 }
             }
         }
@@ -1612,15 +1700,15 @@ int32_t rv1_stc_extract_h7(
 int32_t rv1_stc_gather_lsb_fast(
     const int32_t* coeffs,
     int32_t total_n,
-    uint64_t seed,
+    uint64_t r0,
+    uint64_t r1,
     int32_t use_n,
     uint8_t* out_lsb
 ) {
     if (use_n > total_n || total_n <= 0) return -1;
-    uint64_t st = seed;
-    uint64_t start = splitmix64(st) % static_cast<uint64_t>(total_n);
-    // Find a pseudo-random stride coprime to total_n (guaranteed bijection over [0..total_n-1])
-    uint64_t stride = (splitmix64(st) % static_cast<uint64_t>(total_n)) | 1ULL;
+    uint64_t start = r0 % static_cast<uint64_t>(total_n);
+    // Find a SHAKE-256-derived stride coprime to total_n (guaranteed bijection over [0..total_n-1])
+    uint64_t stride = (r1 % static_cast<uint64_t>(total_n)) | 1ULL;
     auto gcd_u64 = [](uint64_t a, uint64_t b) {
         while (b) { uint64_t t = a % b; a = b; b = t; }
         return a;
@@ -2113,11 +2201,19 @@ int32_t rv1_inv_dwt_2level_v13_mt(
                 std::swap(se0[c], se1[c]);
                 std::swap(de0[c], de1[c]);
             }
-            // Zero-allocation in-place DPB update when frame is stored as a GOP reference (out_ycbcr_padded_3 != nullptr)
-            if (pred_detail_9 && q_detail_9 && out_ycbcr_padded_3) {
-                for (int c = 0; c < det_ch; ++c) {
-                    const float inv_st = 1.0f / c_steps[c];
-                    const float inv_hst = 1.0f / hh_steps[c];
+        }
+    });
+
+    // Barrier-synchronized DPB q_detail update AFTER all 8 inverse-lifting threads finish reading stripe boundaries!
+    // Eliminates the cross-stripe read/write data race on `q_detail_9[y1 - 1]` and `q_detail_9[y1]`!
+    if (pred_detail_9 && q_detail_9 && out_ycbcr_padded_3) {
+        main_pool().run(num_threads, [&](int tid) {
+            const int32_t y0 = (h2 * tid) / num_threads;
+            const int32_t y1 = (h2 * (tid + 1)) / num_threads;
+            for (int c = 0; c < det_ch; ++c) {
+                const float inv_st = 1.0f / c_steps[c];
+                const float inv_hst = 1.0f / hh_steps[c];
+                for (int32_t y = y0; y < y1; ++y) {
                     int32_t* qlh_y = q_detail_9 + (0 * det_ch + c) * plane2 + y * w2;
                     int32_t* qhl_y = q_detail_9 + (1 * det_ch + c) * plane2 + y * w2;
                     int32_t* qhh_y = q_detail_9 + (2 * det_ch + c) * plane2 + y * w2;
@@ -2134,8 +2230,8 @@ int32_t rv1_inv_dwt_2level_v13_mt(
                     }
                 }
             }
-        }
-    });
+        });
+    }
 
     return 0;
 }
@@ -2333,14 +2429,21 @@ int32_t rv1_predict_detail_from_ycbcr_ref_mt(
 namespace {
 
 inline uint64_t tile_sign_mask64(const uint8_t* key32, uint64_t frame_nonce, int32_t c, int32_t ty0, int32_t tx0) {
-    uint64_t s0, s1;
-    std::memcpy(&s0, key32, 8);
-    std::memcpy(&s1, key32 + 8, 8);
-    uint64_t st = s0 ^ (s1 * 0x9e3779b97f4a7c15ULL) ^ frame_nonce ^
-                  (static_cast<uint64_t>(c) * 0x517cc1b727220a95ULL) ^
-                  (static_cast<uint64_t>(ty0) * 0xbf58476d1ce4e5b9ULL) ^
-                  (static_cast<uint64_t>(tx0) * 0x94d049bb133111ebULL);
-    return splitmix64(st);
+    uint8_t msg[66];
+    std::memcpy(msg, key32, 32);
+    std::memcpy(msg + 32, "|RV1_TILE_V16|", 14);
+    for (int b = 0; b < 8; ++b) msg[46 + b] = static_cast<uint8_t>((frame_nonce >> (8 * b)) & 0xFFu);
+    uint32_t uc = static_cast<uint32_t>(c);
+    uint32_t uty = static_cast<uint32_t>(ty0);
+    uint32_t utx = static_cast<uint32_t>(tx0);
+    for (int b = 0; b < 4; ++b) {
+        msg[54 + b] = static_cast<uint8_t>((uc >> (8 * b)) & 0xFFu);
+        msg[58 + b] = static_cast<uint8_t>((uty >> (8 * b)) & 0xFFu);
+        msg[62 + b] = static_cast<uint8_t>((utx >> (8 * b)) & 0xFFu);
+    }
+    Shake256Sponge sp;
+    sp.init_and_absorb_short(msg, sizeof(msg));
+    return sp.next_u64();
 }
 
 static void encode_empirical_14bit_stream(

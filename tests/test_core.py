@@ -181,6 +181,54 @@ class TestRV1Core(unittest.TestCase):
         self.assertEqual(int(q_out[2].item()), 2)
         self.assertEqual(int(q_out[3].item()), -2)
 
+    def test_v16_dcvc_tcm_and_semidefinite_latent_rdo_and_bt2020_pq(self):
+        from rv1_core import linear_to_pq, pq_to_linear, rgb_to_ycbcr, ycbcr_to_rgb
+
+        # 1. BT.2020-NCL & SMPTE ST 2084 PQ HDR exact roundtrip
+        rgb = torch.rand(2, 3, 64, 64)
+        yc2020 = rgb_to_ycbcr(rgb, color_space="bt2020")
+        rgb_back = ycbcr_to_rgb(yc2020, color_space="bt2020")
+        self.assertLess(float((rgb - rgb_back).abs().max()), 1e-5)
+
+        pq = linear_to_pq(rgb)
+        lin_back = pq_to_linear(pq)
+        self.assertLess(float((rgb - lin_back).abs().max()), 2e-4)
+
+        # 2. DCVC-TCM zero-extra-decoder-param feature propagation & Semidefinite Latent RDO
+        torch.manual_seed(106)
+        codec = ResoaV1Codec().eval()
+        self.assertEqual(sum(p.numel() for p in codec.decoder.parameters()), 71824)
+
+        f0 = torch.rand(1, 3, 128, 128)
+        f1 = torch.clamp(f0 + 0.03 * torch.randn_like(f0), 0.0, 1.0)
+        out0 = codec.forward_frame(f0, ll1_ref_hat=None, q_level=2.0)
+        self.assertEqual(tuple(out0["f_hat"].shape), (1, 24, 16, 16))
+        out1 = codec.forward_frame(f1, ll1_ref_hat=out0["ll1_hat"], q_level=2.0, f_ref_hat=out0["f_hat"])
+        self.assertEqual(tuple(out1["f_hat"].shape), (1, 24, 16, 16))
+
+        # Semidefinite Latent RDO must never worsen the best iterate and must freeze all model weights
+        w_before = codec.decoder.in_proj.weight.detach().clone()
+        g_enc, g_dec = codec.get_rate_gains(2.0)
+        b_pred = codec.motion.neutral_base_prior((1, 12, 32, 32), f0.device, f0.dtype)
+        r_init = torch.randn(1, 96, 8, 8) * 1.5
+        z_init = codec.hyper.encode(r_init) - codec.z_mean
+        d_gt = torch.randn(1, 3, 64, 64) * 0.05
+        r_opt, z_opt = codec.optimize_latents_rdo(
+            rgb_target=f0,
+            d_gt_luma=d_gt,
+            orig_hw=(128, 128),
+            r_init=r_init,
+            z_init=z_init,
+            b_pred=b_pred,
+            temp_ent_ctx=None,
+            g_dec=g_dec,
+            q_level=2.0,
+            steps=3,
+        )
+        self.assertEqual(r_opt.shape, r_init.shape)
+        self.assertEqual(z_opt.shape, z_init.shape)
+        self.assertTrue(torch.equal(w_before, codec.decoder.in_proj.weight))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

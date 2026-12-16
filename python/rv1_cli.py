@@ -60,7 +60,7 @@ def _resolve_checkpoint_path(ckpt_path: Optional[str]) -> Optional[str]:
             raise FileNotFoundError(f"Specified RV1 checkpoint does not exist: {ckpt_path}")
         return ckpt_path
     ckpt_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "checkpoints")
-    for fname in ("rv1_v15_unified.pt", "rv1_v14_unified.pt", "rv1_q3_high.pt", "rv1_q2_medhigh.pt"):
+    for fname in ("rv1_v16_unified.pt", "rv1_v15_unified.pt", "rv1_v14_unified.pt", "rv1_q3_high.pt", "rv1_q2_medhigh.pt"):
         candidate = os.path.join(ckpt_dir, fname)
         if os.path.isfile(candidate):
             return candidate
@@ -86,15 +86,36 @@ def _load_codec(ckpt_path: Optional[str], device: torch.device, allow_untrained:
 
 
 def _read_video_frames(
-    path: str, max_frames: int, resize_wh: Optional[Tuple[int, int]] = None
+    path: str, max_frames: int, resize_wh: Optional[Tuple[int, int]] = None, bit_depth: int = 8
 ) -> Tuple[np.ndarray, int, int]:
     cap = cv2.VideoCapture(path)
-    fps = cap.get(cv2.CAP_PROP_FPS)
+    fps = cap.get(cv2.CAP_FPS if hasattr(cv2, "CAP_FPS") else cv2.CAP_PROP_FPS)
+    w_src = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h_src = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    cap.release()
     fps_num = int(round(fps * 1000)) if fps and fps > 1.0 else 30000
     fps_den = 1000
-    if abs(fps - round(fps)) < 1e-2 and fps >= 1.0:
+    if fps and abs(fps - round(fps)) < 1e-2 and fps >= 1.0:
         fps_num, fps_den = int(round(fps)), 1
 
+    if bit_depth == 10 and w_src > 0 and h_src > 0:
+        tw, th = resize_wh if resize_wh is not None else (w_src, h_src)
+        vf_args = ["-vf", f"scale={tw}:{th}:flags=area"] if resize_wh is not None else []
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-i", path, "-frames:v", str(max_frames),
+            *vf_args,
+            "-f", "rawvideo", "-pix_fmt", "rgb48le", "pipe:1",
+        ]
+        raw = subprocess.check_output(cmd)
+        u16 = np.frombuffer(raw, dtype=np.uint16).reshape(-1, th, tw, 3)[:max_frames]
+        if len(u16) == 0:
+            raise RuntimeError(f"Failed to read 10-bit video frames from {path}")
+        # Map 16-bit FFmpeg rgb48le -> 10-bit quantized [0..1023] -> [0.0, 1.0] float32
+        q10 = np.rint(u16.astype(np.float32) * (1023.0 / 65535.0))
+        return (q10 / 1023.0).transpose(0, 3, 1, 2).astype(np.float32), fps_num, fps_den
+
+    cap = cv2.VideoCapture(path)
     frames: List[np.ndarray] = []
     while len(frames) < max_frames:
         ok, bgr = cap.read()
@@ -110,23 +131,49 @@ def _read_video_frames(
     return np.stack(frames, axis=0), fps_num, fps_den
 
 
-def _write_video_mp4(frames_tchw: np.ndarray, out_path: str, fps: float) -> None:
+def _write_video_mp4(
+    frames_tchw: np.ndarray, out_path: str, fps: float, bit_depth: int = 8, color_space: str = "bt709"
+) -> None:
     T, _, H, W = frames_tchw.shape
     if out_path.lower().endswith(".png"):
-        bgr = cv2.cvtColor(np.clip(np.rint(frames_tchw[0].transpose(1, 2, 0) * 255.0), 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
-        cv2.imwrite(out_path, bgr)
+        if bit_depth == 10:
+            u16 = np.clip(np.rint(frames_tchw[0].transpose(1, 2, 0) * 65535.0), 0, 65535).astype(np.uint16)
+            cv2.imwrite(out_path, cv2.cvtColor(u16, cv2.COLOR_RGB2BGR))
+        else:
+            bgr = cv2.cvtColor(np.clip(np.rint(frames_tchw[0].transpose(1, 2, 0) * 255.0), 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+            cv2.imwrite(out_path, bgr)
         return
-    u8_rgb = np.ascontiguousarray(np.clip(np.rint(frames_tchw.transpose(0, 2, 3, 1) * 255.0), 0, 255).astype(np.uint8))
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", f"{fps:.3f}",
-        "-i", "pipe:0",
-        "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p",
-        out_path,
-    ]
+    if bit_depth == 10:
+        u16_rgb = np.ascontiguousarray(
+            np.clip(np.rint(frames_tchw.transpose(0, 2, 3, 1) * 65535.0), 0, 65535).astype(np.uint16)
+        )
+        hdr_flags = (
+            ["-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
+            if color_space == "bt2020"
+            else []
+        )
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", f"{W}x{H}", "-r", f"{fps:.3f}",
+            "-i", "pipe:0",
+            "-c:v", "libx265", "-crf", "12", "-pix_fmt", "yuv420p10le",
+            *hdr_flags,
+            out_path,
+        ]
+        raw_bytes = u16_rgb.tobytes()
+    else:
+        u8_rgb = np.ascontiguousarray(np.clip(np.rint(frames_tchw.transpose(0, 2, 3, 1) * 255.0), 0, 255).astype(np.uint8))
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", f"{fps:.3f}",
+            "-i", "pipe:0",
+            "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p",
+            out_path,
+        ]
+        raw_bytes = u8_rgb.tobytes()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     assert proc.stdin is not None
-    proc.stdin.write(u8_rgb.tobytes())
+    proc.stdin.write(raw_bytes)
     proc.stdin.close()
     rc = proc.wait()
     if rc != 0:
@@ -160,7 +207,12 @@ def cmd_encode(args: argparse.Namespace) -> None:
         w_s, h_s = args.resize.lower().split("x")
         resize_wh = (int(w_s), int(h_s))
 
-    clips, fps_num, fps_den = _read_video_frames(args.input, args.max_frames, resize_wh=resize_wh)
+    bit_depth = 10 if (args.bit_depth == 10 or args.hdr_pq) else 8
+    color_space = "bt2020" if args.hdr_pq else "bt709"
+    preset_map = {"fast": 0, "balanced": 2, "slow": 5}
+    rdo_steps = args.rdo_steps if args.rdo_steps is not None else preset_map[args.preset]
+
+    clips, fps_num, fps_den = _read_video_frames(args.input, args.max_frames, resize_wh=resize_wh, bit_depth=bit_depth)
     T, _, H, W = clips.shape
 
     kem_pk = open(args.kem_pk, "rb").read() if args.kem_pk else None
@@ -189,7 +241,10 @@ def cmd_encode(args: argparse.Namespace) -> None:
         pqc_dsa_pk=dsa_pk,
         enable_pframe_stc=not args.no_pframe_stc,
         use_rdoq=not args.no_rdoq,
-        metadata={"encoder": "RV1-v1.5", "q_base": round(args.q, 3)},
+        metadata={"encoder": "RV1-v1.6", "q_base": round(args.q, 3), "preset": args.preset, "rdo_steps": rdo_steps},
+        rdo_steps=rdo_steps,
+        bit_depth=bit_depth,
+        color_space=color_space,
     )
     dt = time.perf_counter() - t0
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
@@ -213,22 +268,36 @@ def cmd_decode(args: argparse.Namespace) -> None:
     dsa_pk = open(args.dsa_pk, "rb").read() if args.dsa_pk else None
 
     t0 = time.perf_counter()
-    res = decode_rv1_container(codec, stream_bytes, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk)
+    res = decode_rv1_container(
+        codec,
+        stream_bytes,
+        pqc_kem_sk=kem_sk,
+        pqc_dsa_pk=dsa_pk,
+        start_frame=args.start_frame,
+        end_frame=args.end_frame,
+    )
     dt = time.perf_counter() - t0
 
     info = res["container"]
     reports = res["reports"]
     verified = sum(1 for r in reports if r["provenance_verified"] is True)
     failed = sum(1 for r in reports if r["provenance_verified"] is False)
-    if args.output:
-        _write_video_mp4(res["frames_tchw"], args.output, info["fps"])
+    if args.output and len(res["frames_tchw"]) > 0:
+        _write_video_mp4(
+            res["frames_tchw"],
+            args.output,
+            info["fps"],
+            bit_depth=info.get("bit_depth", 8),
+            color_space=info.get("color_space", "bt709"),
+        )
 
     print(
-        f"[RV1 Decode] {info['num_frames']} frames @ {info['width']}x{info['height']} ({info['fps']:.2f} fps) "
-        f"in {dt*1000.0:.1f} ms ({info['num_frames']/max(dt,1e-6):.1f} fps) | "
+        f"[RV1 Decode] {len(reports)}/{info['num_frames']} frames @ {info['width']}x{info['height']} "
+        f"({info.get('bit_depth', 8)}-bit {info.get('color_space', 'bt709').upper()}, {info['fps']:.2f} fps) "
+        f"in {dt*1000.0:.1f} ms ({len(reports)/max(dt,1e-6):.1f} fps) | "
         f"STC Provenance Verified: {verified}/{len(reports)} (Failed: {failed})"
     )
-    if failed > 0:
+    if failed > 0 or (args.require_verified and verified != len(reports)):
         sys.exit(2)
 
 
@@ -240,6 +309,7 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     print(f"File           : {args.input} ({len(raw):,} bytes)")
     print(f"Format         : {'RV1V Multi-Frame Stream Container' if info['is_container'] else 'RV1 Single-Frame Raw NAL'}")
     print(f"Geometry & FPS : {W}x{H} @ {info['fps']:.3f} fps | Frames={T} | GOP={info['gop_size']} | Base Q={info['default_q']:.2f}")
+    print(f"Color Profile  : {info.get('bit_depth', 8)}-bit {'BT.2020-NCL PQ HDR' if info.get('color_space') == 'bt2020' else 'BT.709 SDR'}")
     print(f"Total Stream   : {bpp:.4f} bpp | Embedded ML-DSA-65 PubKey: {len(info['pqc_dsa_pk']) if info['pqc_dsa_pk'] else 0} B")
     if info["metadata"]:
         print(f"Metadata       : {json.dumps(info['metadata'])}")
@@ -307,6 +377,10 @@ def main() -> None:
     pe.add_argument("--save-ephemeral-sk", type=str, default=None)
     pe.add_argument("--no-pframe-stc", action="store_true")
     pe.add_argument("--no-rdoq", action="store_true")
+    pe.add_argument("--preset", choices=["fast", "balanced", "slow"], default="fast", help="Encoder RDO preset (slow enables 5-step Semidefinite Latent RDO)")
+    pe.add_argument("--rdo-steps", type=int, default=None, help="Explicit Semidefinite Latent RDO iteration count")
+    pe.add_argument("--bit-depth", type=int, choices=[8, 10], default=8, help="8-bit SDR or 10-bit HDR container signaling")
+    pe.add_argument("--hdr-pq", action="store_true", help="Enable 10-bit ITU-R BT.2020-NCL + SMPTE ST 2084 PQ HDR profile")
     pe.set_defaults(func=cmd_encode)
 
     pd = sub.add_parser("decode", help="Decode .rv1 container or NAL and verify STC provenance")
@@ -317,6 +391,9 @@ def main() -> None:
     pd.add_argument("--device", type=str, default="auto")
     pd.add_argument("--kem-sk", type=str, default=None)
     pd.add_argument("--dsa-pk", type=str, default=None)
+    pd.add_argument("--start-frame", type=int, default=0, help="O(1) GOP-seek start frame index")
+    pd.add_argument("--end-frame", type=int, default=None, help="Optional exclusive end frame index")
+    pd.add_argument("--require-verified", action="store_true", help="Exit non-zero unless 100%% of decoded frames pass STC verification")
     pd.set_defaults(func=cmd_decode)
 
     pi = sub.add_parser("inspect", help="Inspect .rv1 container frame table and bitrate stats")

@@ -1,13 +1,13 @@
 {
   "title": "Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming",
-  "description": "Open-source, clean-room wavelet-conditioned unified variable-rate neural video codec (v1.5.0) designed for 4K/8K streaming with 16.0x lower measured FP16 decoder GPU memory, a 71,824-parameter base synthesis decoder + 1,428-parameter CrossBandDetailPredictor (73,252 total params, 146.5 KB FP16) achieving real-time 4K end-to-end decoding (32.27 ms / 31.0 fps P-frame w/ Merkle STC and 31.42 ms / 31.8 fps I-frame w/ ML-KEM-768 + ML-DSA-65 on Apple M3 Max), encoder-only Bayesian RDOQ + 8x8 zero-tile RDO detail pruning (3.04x-3.05x SVT-AV1 BPP, 30.65-33.76 dB PSNR, 67.0-92.2 VMAF from 1 unified model), 3-wavefront SC-ChARM context coding, seekable RV1V multi-frame stream container & CLI, multi-frame browser WebGPU .rv1 video player, zero-transcode SFU spatial layer dropping, native NIST FIPS-203 ML-KEM-768 format-compliant selective encryption, and full-GOP Wet-Paper Viterbi Syndrome-Trellis Codes carrying keyframe FIPS-204 ML-DSA-65 signatures (3,309 B) and per-P-frame 32-byte SHAKE-256 Causal-DAG Merkle tags.",
+  "description": "Open-source, clean-room wavelet-conditioned unified variable-rate neural video codec (v1.6.0) with a committed unified checkpoint (checkpoints/rv1_v16_unified.pt), DCVC-TCM temporal feature propagation (0 extra decoder parameters; 71,824-param synthesis decoder + 1,428-param CrossBandDetailPredictor = 73,252 params / 146.5 KB FP16), encoder-only Semidefinite Latent RDO, 16.0x lower measured FP16 decoder GPU memory (63.75 MB @ 4K, 255.0 MB @ 8K vs. 1,020 MB / 4,080 MB pixel-space baseline), pure NIST FIPS-202 SHAKE-256 selective encryption (+1 B / +0.008% overhead, zero SplitMix64 PRNGs), barrier-synchronized race-free multi-threaded C++ DPB iDWT, 10-bit BT.2020-PQ HDR signaling, full-stack WebGPU Compute (23 WGSL shaders) + freestanding WebAssembly SIMD browser playback (20.04 ms/frame = 49.9 fps on Apple Metal-3 with in-browser ML-KEM-768 and ML-DSA-65 verification and <=3-slot ring-buffer DPB), and honest equal-quality 5-codec benchmarks across 4 held-out Xiph clips x 32-frame GOPs (5.59x equal-PSNR / 4.88x equal-VMAF / 3.90x equal-MS-SSIM BPP vs. SVT-AV1 over a 4.35 dB overlap band) plus true native 3840x2160 4K camera timing (37.8-38.6 ms/frame on M3 Max; turnkey CUDA script included for pending NVIDIA Jetson AGX Orin validation).",
   "creators": [
     {
       "name": "Cox, Joe",
       "affiliation": "Resoa Project"
     }
   ],
-  "version": "1.5.0",
+  "version": "1.6.0",
   "license": "apache-2.0",
   "upload_type": "software",
   "access_right": "open",
@@ -16,14 +16,16 @@
     "neural video compression",
     "lifting wavelet transform",
     "variable-rate compression",
-    "rate-distortion optimized quantization",
+    "temporal contextual memory",
     "post-quantum cryptography",
     "ML-KEM-768",
     "ML-DSA-65",
+    "SHAKE-256",
     "syndrome-trellis codes",
     "steganography",
     "rANS",
     "WebGPU",
+    "WebAssembly SIMD",
     "4K video",
     "8K video"
   ]

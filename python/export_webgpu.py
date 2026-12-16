@@ -90,6 +90,8 @@ def export_full_client_to_webgpu(
         "motion.ms_stage1.",
         "motion.ms_stage2.",
         "motion.warp_refine.",
+        "motion.tcm_ent_proj.",
+        "motion.tcm_base_head.",
         "motion.v_log_scale",
         "z_mean",
         "z_log_scale",
@@ -98,7 +100,7 @@ def export_full_client_to_webgpu(
     )
     selected = [(k, v) for k, v in codec.state_dict().items() if k.startswith(client_prefixes)]
     return _pack_named_tensors(
-        selected, out_bin_path, out_manifest_path, dtype=dtype, fmt_name="rv1_webgpu_client_v15"
+        selected, out_bin_path, out_manifest_path, dtype=dtype, fmt_name="rv1_webgpu_client_v16"
     )
 
 

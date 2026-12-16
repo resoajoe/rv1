@@ -95,6 +95,7 @@ def _compute_clip_rd_loss(
     total_mse_sfu = 0.0
     total_mse_ll1 = 0.0
     ll1_ref_hat = None
+    f_ref_hat = None
 
     for t in range(T):
         x_t = clips[:, t]
@@ -106,7 +107,7 @@ def _compute_clip_rd_loss(
         else:
             q_t = q_level
 
-        out = model.forward_frame(x_t, ll1_ref_hat=ll1_ref_hat, detail_step=None, q_level=q_t)
+        out = model.forward_frame(x_t, ll1_ref_hat=ll1_ref_hat, f_ref_hat=f_ref_hat, detail_step=None, q_level=q_t)
 
         mse_full_rgb = F.mse_loss(out["rgb_hat"], x_t)
         mse_sfu_rgb = F.mse_loss(out["rgb_sfu_hat"], x_t)
@@ -150,7 +151,9 @@ def _compute_clip_rd_loss(
         total_mse_full += float(mse_full_rgb.item())
         total_mse_sfu += float(mse_sfu_rgb.item())
         total_mse_ll1 += float(mse_ll1_rgb.item())
-        ll1_ref_hat = out["ll1_hat"] if (t + 1) % 3 != 0 else out["ll1_hat"].detach()
+        keep_grad = (t + 1) % 3 != 0
+        ll1_ref_hat = out["ll1_hat"] if keep_grad else out["ll1_hat"].detach()
+        f_ref_hat = out["f_hat"] if keep_grad else out["f_hat"].detach()
 
     return (
         total_loss / T,
@@ -243,9 +246,11 @@ def main():
     warm_started = False
     resume_path: Optional[str] = args.resume
     if resume_path is None:
-        cand = os.path.join(args.out_dir, "rv1_v14_unified.pt")
-        if os.path.exists(cand):
-            resume_path = cand
+        for cand_name in ("rv1_v15_unified.pt", "rv1_v14_unified.pt"):
+            cand = os.path.join(args.out_dir, cand_name)
+            if os.path.exists(cand):
+                resume_path = cand
+                break
     if resume_path and os.path.exists(resume_path):
         n_loaded = _warm_start_from_checkpoint(model, resume_path)
         warm_started = n_loaded > 20
@@ -319,19 +324,21 @@ def main():
 
     # Save Phase-2 snapshot before frozen-backbone calibration
     torch.save(
-        {"model": {k: v.detach().cpu() for k, v in model.state_dict().items()}, "unified_v15": True},
-        os.path.join(args.out_dir, "rv1_v15_unified.pt"),
+        {"model": {k: v.detach().cpu() for k, v in model.state_dict().items()}, "unified_v16": True},
+        os.path.join(args.out_dir, "rv1_v16_unified.pt"),
     )
 
-    # Phase 3: Gain-Bank + Detail-Prior Fine Calibration (freezes shared conv backbone; polishes rate gains & detail prior!)
+    # Phase 3: Gain-Bank + Detail-Prior + TCM Fine Calibration
     if args.epochs_gain_cal > 0:
-        print(f"  [Phase 3: Gain-Bank & Detail-Prior Calibration] {args.epochs_gain_cal} epochs...", flush=True)
+        print(f"  [Phase 3: Gain-Bank, Detail-Prior & TCM Calibration] {args.epochs_gain_cal} epochs...", flush=True)
         cal_params = [
             model.log_gain_enc,
             model.log_gain_dec,
             model.log_gain_v_enc,
             model.log_gain_v_dec,
             *list(model.detail_predictor.parameters()),
+            *list(model.motion.tcm_ent_proj.parameters()),
+            *list(model.motion.tcm_base_head.parameters()),
         ]
         cal_ids = {id(p) for p in cal_params}
         for p in model.parameters():
@@ -378,14 +385,17 @@ def main():
             ckpt_path,
         )
 
+    unified_v16_path = os.path.join(args.out_dir, "rv1_v16_unified.pt")
     unified_v15_path = os.path.join(args.out_dir, "rv1_v15_unified.pt")
     unified_compat_path = os.path.join(args.out_dir, "rv1_v14_unified.pt")
     payload = {
         "model": cpu_state,
         "schedule": DEFAULT_RD_SCHEDULE,
+        "unified_v16": True,
         "unified_v15": True,
         "total_train_seconds": round(total_train_sec, 2),
     }
+    torch.save(payload, unified_v16_path)
     torch.save(payload, unified_v15_path)
     torch.save(payload, unified_compat_path)
 
@@ -407,10 +417,14 @@ def main():
         dtype="float16",
     )
     det_params = sum(p.numel() for p in model_cpu.detail_predictor.parameters())
+    tcm_params = sum(p.numel() for p in model_cpu.motion.tcm_ent_proj.parameters()) + sum(
+        p.numel() for p in model_cpu.motion.tcm_base_head.parameters()
+    )
     print(
-        f"[RV1 v1.5 Unified Trainer] Finished in {total_train_sec:.1f}s -> {unified_v15_path}\n"
+        f"[RV1 v1.6 Unified Trainer] Finished in {total_train_sec:.1f}s -> {unified_v16_path}\n"
         f"  WebGPU Base Synthesis Decoder : {dec_m['totalParameters']:,} params ({dec_m['totalBytes']:,} B)\n"
         f"  Cross-Band Detail Prior Head  : {det_params:,} params ({det_params * 2:,} B FP16)\n"
+        f"  DCVC-TCM Wavelet Memory Heads : {tcm_params:,} params ({tcm_params * 2:,} B FP16)\n"
         f"  WebGPU Full Client Stack      : {cli_m['totalParameters']:,} params ({cli_m['totalBytes']:,} B)",
         flush=True,
     )
