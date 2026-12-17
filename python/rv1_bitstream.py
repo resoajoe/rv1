@@ -678,6 +678,23 @@ def strip_detail_layer_sfu(nal_bytes: bytes) -> bytes:
     return new_hdr + pqc_hdr + new_offsets + keep_payload
 
 
+_PINNED_XFER_CACHE: Dict[Tuple[Tuple[int, ...], torch.dtype], torch.Tensor] = {}
+
+
+def _gpu_to_f32_numpy(t: torch.Tensor) -> np.ndarray:
+    """Device tensor -> fresh CPU float32 ndarray (uses cached pinned FP16 staging on CUDA)."""
+    if t.device.type != "cuda" or t.dtype != torch.float16:
+        return t.float().cpu().numpy()
+    key = (tuple(t.shape), t.dtype)
+    buf = _PINNED_XFER_CACHE.get(key)
+    if buf is None:
+        buf = torch.empty(t.shape, dtype=t.dtype).pin_memory()
+        if len(_PINNED_XFER_CACHE) < 8:
+            _PINNED_XFER_CACHE[key] = buf
+    buf.copy_(t)
+    return buf.float().numpy()
+
+
 @torch.no_grad()
 def decode_nal_to_frame(
     codec: ResoaV1Codec,
@@ -973,11 +990,11 @@ def decode_nal_to_frame(
         d_base_t = codec.detail_predictor(b_hat)
         if is_fused_detail_mode:
             d_base_t = d_base_t * 0.35
-        bd_cat = torch.cat([b_hat, d_base_t.reshape(1, 12, pad_h // 4, pad_w // 4)], dim=1).float().cpu().numpy()[0]
+        bd_cat = _gpu_to_f32_numpy(torch.cat([b_hat, d_base_t.reshape(1, 12, pad_h // 4, pad_w // 4)], dim=1))[0]
         b_hat_np = bd_cat[:12]
         d_base_pred_np = bd_cat[12:].reshape(3, pad_h // 2, pad_w // 2)
     else:
-        b_hat_np = b_hat.float().cpu().numpy()[0]
+        b_hat_np = _gpu_to_f32_numpy(b_hat)[0]
     t_synth_ms = (time.perf_counter() - t_synth_0) * 1000.0
 
     # 3. Collect Overlapped Detail rANS (+ Optional Y-Warped / Base-Prior Predictor & STC Verify)

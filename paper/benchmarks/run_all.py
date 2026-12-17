@@ -1100,7 +1100,7 @@ def run_empirical_vram_and_e2e_latency(
 # EXPERIMENT 3: REAL PQC OVERHEAD & 0-BIT PURE SHAKE-256 ENCRYPTION PENALTY
 # =====================================================================
 def run_pqc_overhead_benchmark(ckpt_dir: str, test_video_dir: str, device: torch.device) -> Dict[str, Any]:
-    print("\n=== Experiment 3: Real OpenSSL 3.6.3 PQC Latency & Pure SHAKE-256 0-Bit Encryption Overhead ===")
+    print("\n=== Experiment 3: Real OpenSSL 3.5+ EVP PQC Latency & Pure SHAKE-256 0-Bit Encryption Overhead ===")
     N = 100
     pk, sk = mlkem768_keygen()
     t0 = time.perf_counter()
