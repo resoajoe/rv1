@@ -1,11 +1,13 @@
 """
-Optional TensorRT FP16 Acceleration for Resoa-V1 (RV1) v1.7 on NVIDIA Jetson AGX Orin / CUDA GPUs.
+Optional TensorRT FP16 Acceleration for Resoa-V1 (RV1) v1.7+ on NVIDIA Jetson AGX Orin / CUDA GPUs.
 
-Compiles the hot quarter-resolution / eighth-resolution decoder submodules (`decoder`, `detail_predictor`,
-`motion.ms_stage1`, `motion.ms_stage2`, `motion.warp_refine`, `motion.tcm_base_head`, `hyper.h_s`)
-using `torch_tensorrt` (when installed) or ONNX + TensorRT Python API (`tensorrt`), caching engines on disk
-by `(resolution, ckpt_hash)` for zero-warmup startup. Falls back cleanly to PyTorch FP16 CUDA when TensorRT
-is not installed.
+By default, compiles the entropy-safe reconstruction submodules (`motion.warp_refine`,
+`motion.tcm_base_head`, `detail_predictor`) via ONNX + TensorRT Python API (`tensorrt`),
+caching engines on disk by `(resolution, param_count, sha256_weights)` with automatic
+PyTorch fallback for non-matching input shapes. Entropy-path modules (`hyper.h_s`,
+`motion.ms_stage1`, `motion.ms_stage2`) are excluded by default because TensorRT FP16
+rounding differs from PyTorch FP16 and desynchronizes rANS across heterogeneous
+encoder/decoder peers; pass `include_entropy_path=True` only for matched TRT-to-TRT peers.
 """
 
 from __future__ import annotations
@@ -37,8 +39,11 @@ def _has_tensorrt_and_onnx() -> bool:
 class _TrtEngineModule(nn.Module):
     """Lightweight zero-copy CUDA TensorRT engine wrapper drop-in for any single-input nn.Module."""
 
-    def __init__(self, engine_bytes: bytes):
+    def __init__(self, engine_bytes: bytes, fallback: Optional[nn.Module] = None):
         super().__init__()
+        # Engines are built for one static input shape. Keep the original PyTorch module (unregistered, so the
+        # codec's state_dict keys do not change) and use it for any other resolution, e.g. 1080p after a 4K build.
+        self._fallback = (fallback,)
         import tensorrt as trt
 
         logger = trt.Logger(trt.Logger.WARNING)
@@ -47,8 +52,13 @@ class _TrtEngineModule(nn.Module):
         self.context = self.engine.create_execution_context()
         self.in_name = self.engine.get_tensor_name(0)
         self.out_name = self.engine.get_tensor_name(1)
+        self.static_in_shape = tuple(self.engine.get_tensor_shape(self.in_name))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if tuple(x.shape) != self.static_in_shape or x.dtype != torch.float16 or not x.is_cuda:
+            if self._fallback[0] is None:
+                raise RuntimeError(f"TensorRT engine built for {self.static_in_shape}, got {tuple(x.shape)}")
+            return self._fallback[0](x)
         x_c = x.contiguous()
         self.context.set_input_shape(self.in_name, tuple(x_c.shape))
         out_shape = tuple(self.context.get_tensor_shape(self.out_name))
@@ -60,9 +70,18 @@ class _TrtEngineModule(nn.Module):
         return out
 
 
+def _weights_digest(mod: nn.Module) -> str:
+    """SHA-256 over a module's weights, so a cached engine is never reused for a different checkpoint."""
+    h = hashlib.sha256()
+    for k, v in sorted(mod.state_dict().items()):
+        h.update(k.encode())
+        h.update(v.detach().float().cpu().numpy().tobytes())
+    return h.hexdigest()[:12]
+
+
 def _build_trt_fp16_engine(mod: nn.Module, sample_input: torch.Tensor, cache_path: Optional[str] = None) -> nn.Module:
     if cache_path and os.path.isfile(cache_path):
-        return _TrtEngineModule(open(cache_path, "rb").read())
+        return _TrtEngineModule(open(cache_path, "rb").read(), fallback=mod)
 
     import io
     import tensorrt as trt
@@ -97,13 +116,14 @@ def _build_trt_fp16_engine(mod: nn.Module, sample_input: torch.Tensor, cache_pat
         os.makedirs(os.path.dirname(cache_path), exist_ok=True)
         with open(cache_path, "wb") as f:
             f.write(plan_bytes)
-    return _TrtEngineModule(plan_bytes)
+    return _TrtEngineModule(plan_bytes, fallback=mod)
 
 
 def accelerate_codec_tensorrt(
     codec: nn.Module,
     pad_hw: Tuple[int, int] = (2176, 3840),
     cache_dir: Optional[str] = None,
+    include_entropy_path: bool = False,
 ) -> bool:
     """
     In-place accelerate the hottest FP16 CUDA submodules of `ResoaV1Codec` via TensorRT FP16
@@ -123,9 +143,17 @@ def accelerate_codec_tensorrt(
         f"{H}x{W}:{sum(p.numel() for p in codec.parameters())}".encode()
     ).hexdigest()[:12]
 
-    def _cpath(name: str) -> Optional[str]:
-        return os.path.join(cache_dir, f"rv1_v17_{name}_{H}x{W}_{sig_h}.plan") if cache_dir else None
+    def _cpath(name: str, mod: nn.Module) -> Optional[str]:
+        if not cache_dir:
+            return None
+        return os.path.join(cache_dir, f"rv1_v17_{name}_{H}x{W}_{sig_h}_{_weights_digest(mod)}.plan")
 
+    # `hyper.h_s`, `motion.ms_stage1` and `motion.ms_stage2` feed the entropy model (hyperprior parameters, temporal
+    # entropy context, and the flow that warps the TCM context). TensorRT FP16 rounds differently from PyTorch FP16,
+    # so accelerating them desynchronizes rANS against any stream encoded without the very same engines
+    # (measured on Orin: 34.15 dB -> 18.37 dB for a PyTorch-encoded 4K I-frame). They are therefore opt-in and only
+    # valid when the encoder and decoder both run these exact engines.
+    entropy_path = {"ms_stage1", "ms_stage2", "h_s"}
     targets = [
         (codec.motion, "ms_stage1", torch.zeros(1, codec.motion_ch, H // 32, W // 32, device=dev, dtype=torch.float16)),
         (codec.motion, "ms_stage2", torch.zeros(1, 64, H // 16, W // 16, device=dev, dtype=torch.float16)),
@@ -135,11 +163,14 @@ def accelerate_codec_tensorrt(
         (codec.hyper, "h_s", torch.zeros(1, codec.hyper_ch, H // 64, W // 64, device=dev, dtype=torch.float16)),
     ]
 
+    if not include_entropy_path:
+        targets = [t for t in targets if t[1] not in entropy_path]
+
     compiled = 0
     for parent, attr, sample in targets:
         try:
             orig_mod = getattr(parent, attr)
-            trt_mod = _build_trt_fp16_engine(orig_mod, sample, _cpath(attr))
+            trt_mod = _build_trt_fp16_engine(orig_mod, sample, _cpath(attr, orig_mod))
             setattr(parent, attr, trt_mod)
             compiled += 1
         except Exception as exc:

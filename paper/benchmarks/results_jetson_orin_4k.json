@@ -1,14 +1,16 @@
 {
-  "version": "1.6-tcm-latentrdo-webgpu-wasm",
+  "version": "1.7-orin-30fps-gpuidwt",
   "exp2_empirical_vram_and_latency": {
-    "rv1_decoder_params": 71824,
-    "rv1_detail_predictor_params": 1428,
-    "rv1_total_synthesis_params": 73252,
+    "rv1_decoder_params": 67088,
+    "rv1_detail_predictor_params": 264,
+    "rv1_total_synthesis_params": 67352,
     "pixel_nn_decoder_params": 69484,
     "device": "cuda",
     "gpu_name": "Orin",
     "is_true_native_4k_footage": true,
     "jetson_agx_orin_hardware_executed": true,
+    "gpu_idwt_enabled": true,
+    "tensorrt_fp16_enabled": true,
     "empirical_vram_fp16": [
       {
         "resolution": "1080p",
@@ -45,30 +47,30 @@
         "is_true_native_source": true,
         "width": 1920,
         "height": 1080,
-        "iframe_nal_bytes": 87696,
-        "pframe_nal_bytes": 22897,
+        "iframe_nal_bytes": 88197,
+        "pframe_nal_bytes": 21889,
         "iframe_provenance_verified": true,
         "pframe_provenance_verified": true,
         "iframe_decode_ms": {
           "pqc_kem_kdf_ms": 0.37,
-          "rans_and_context_base_ms": 12.99,
-          "neural_synthesis_ms": 4.99,
+          "rans_and_context_base_ms": 12.48,
+          "neural_synthesis_ms": 3.68,
           "rans_detail_ms": 4.13,
-          "stc_and_mldsa65_ms": 4.91,
-          "inverse_dwt_and_color_ms": 4.63,
-          "total_end_to_end_ms": 24.14
+          "stc_and_mldsa65_ms": 4.76,
+          "inverse_dwt_and_color_ms": 4.78,
+          "total_end_to_end_ms": 22.33
         },
         "pframe_decode_ms": {
           "pqc_kem_kdf_ms": 0.06,
-          "rans_and_context_base_ms": 19.17,
-          "neural_synthesis_ms": 5.03,
-          "rans_detail_ms": 0.6,
-          "stc_and_mldsa65_ms": 1.11,
-          "inverse_dwt_and_color_ms": 3.08,
-          "total_end_to_end_ms": 29.41
+          "rans_and_context_base_ms": 17.81,
+          "neural_synthesis_ms": 3.76,
+          "rans_detail_ms": 0.68,
+          "stc_and_mldsa65_ms": 1.15,
+          "inverse_dwt_and_color_ms": 4.22,
+          "total_end_to_end_ms": 26.74
         },
-        "pframe_e2e_fps": 34.0,
-        "pframe_gpu_synth_plus_idwt_ms": 8.11,
+        "pframe_e2e_fps": 37.4,
+        "pframe_gpu_synth_plus_idwt_ms": 7.98,
         "passes_33_3ms_realtime_budget": true
       },
       {
@@ -77,30 +79,30 @@
         "is_true_native_source": true,
         "width": 3840,
         "height": 2160,
-        "iframe_nal_bytes": 611627,
-        "pframe_nal_bytes": 177622,
+        "iframe_nal_bytes": 655063,
+        "pframe_nal_bytes": 183955,
         "iframe_provenance_verified": true,
         "pframe_provenance_verified": true,
         "iframe_decode_ms": {
-          "pqc_kem_kdf_ms": 0.4,
-          "rans_and_context_base_ms": 28.45,
-          "neural_synthesis_ms": 16.29,
-          "rans_detail_ms": 14.57,
-          "stc_and_mldsa65_ms": 9.55,
-          "inverse_dwt_and_color_ms": 15.28,
-          "total_end_to_end_ms": 62.92
+          "pqc_kem_kdf_ms": 0.42,
+          "rans_and_context_base_ms": 28.61,
+          "neural_synthesis_ms": 10.51,
+          "rans_detail_ms": 15.83,
+          "stc_and_mldsa65_ms": 9.27,
+          "inverse_dwt_and_color_ms": 16.9,
+          "total_end_to_end_ms": 58.97
         },
         "pframe_decode_ms": {
-          "pqc_kem_kdf_ms": 0.07,
-          "rans_and_context_base_ms": 38.07,
-          "neural_synthesis_ms": 16.3,
-          "rans_detail_ms": 1.56,
-          "stc_and_mldsa65_ms": 5.23,
-          "inverse_dwt_and_color_ms": 9.84,
-          "total_end_to_end_ms": 65.73
+          "pqc_kem_kdf_ms": 0.08,
+          "rans_and_context_base_ms": 33.39,
+          "neural_synthesis_ms": 10.49,
+          "rans_detail_ms": 1.63,
+          "stc_and_mldsa65_ms": 5.16,
+          "inverse_dwt_and_color_ms": 10.57,
+          "total_end_to_end_ms": 55.89
         },
-        "pframe_e2e_fps": 15.21,
-        "pframe_gpu_synth_plus_idwt_ms": 26.14,
+        "pframe_e2e_fps": 17.89,
+        "pframe_gpu_synth_plus_idwt_ms": 21.06,
         "passes_33_3ms_realtime_budget": false
       }
     ],
@@ -110,9 +112,9 @@
         "resolution": "3840x2160",
         "frames": 8,
         "q_base": 2.0,
-        "bpp": 0.31606,
-        "psnr_db": 33.34,
-        "avg_pframe_decode_ms": 69.04,
+        "bpp": 0.33963,
+        "psnr_db": 33.88,
+        "avg_pframe_decode_ms": 59.49,
         "stc_verified": "8/8"
       }
     ],
