@@ -1,8 +1,8 @@
 {
   "format": "rv1_webgpu_weights_v1",
   "dtype": "float16",
-  "totalParameters": 71824,
-  "totalBytes": 143648,
+  "totalParameters": 67088,
+  "totalBytes": 134176,
   "tensors": [
     {
       "name": "in_proj.weight",
@@ -179,39 +179,6 @@
       "byteLength": 128
     },
     {
-      "name": "res2c.dw.weight",
-      "shape": [
-        64,
-        1,
-        3,
-        3
-      ],
-      "dtype": "float16",
-      "byteOffset": 127936,
-      "byteLength": 1152
-    },
-    {
-      "name": "res2c.pw.weight",
-      "shape": [
-        64,
-        64,
-        1,
-        1
-      ],
-      "dtype": "float16",
-      "byteOffset": 129088,
-      "byteLength": 8192
-    },
-    {
-      "name": "res2c.pw.bias",
-      "shape": [
-        64
-      ],
-      "dtype": "float16",
-      "byteOffset": 137280,
-      "byteLength": 128
-    },
-    {
       "name": "up2.weight",
       "shape": [
         48,
@@ -220,7 +187,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 137408,
+      "byteOffset": 127936,
       "byteLength": 6144
     },
     {
@@ -229,7 +196,7 @@
         48
       ],
       "dtype": "float16",
-      "byteOffset": 143552,
+      "byteOffset": 134080,
       "byteLength": 96
     }
   ]

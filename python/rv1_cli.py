@@ -60,7 +60,7 @@ def _resolve_checkpoint_path(ckpt_path: Optional[str]) -> Optional[str]:
             raise FileNotFoundError(f"Specified RV1 checkpoint does not exist: {ckpt_path}")
         return ckpt_path
     ckpt_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "checkpoints")
-    for fname in ("rv1_v16_unified.pt", "rv1_v15_unified.pt", "rv1_v14_unified.pt", "rv1_q3_high.pt", "rv1_q2_medhigh.pt"):
+    for fname in ("rv1_v17_unified.pt", "rv1_v16_unified.pt", "rv1_v15_unified.pt", "rv1_v14_unified.pt", "rv1_q3_high.pt", "rv1_q2_medhigh.pt"):
         candidate = os.path.join(ckpt_dir, fname)
         if os.path.isfile(candidate):
             return candidate

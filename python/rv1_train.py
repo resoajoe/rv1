@@ -324,8 +324,8 @@ def main():
 
     # Save Phase-2 snapshot before frozen-backbone calibration
     torch.save(
-        {"model": {k: v.detach().cpu() for k, v in model.state_dict().items()}, "unified_v16": True},
-        os.path.join(args.out_dir, "rv1_v16_unified.pt"),
+        {"model": {k: v.detach().cpu() for k, v in model.state_dict().items()}, "unified_v17": True, "unified_v16": True},
+        os.path.join(args.out_dir, "rv1_v17_unified.pt"),
     )
 
     # Phase 3: Gain-Bank + Detail-Prior + TCM Fine Calibration
@@ -385,16 +385,19 @@ def main():
             ckpt_path,
         )
 
+    unified_v17_path = os.path.join(args.out_dir, "rv1_v17_unified.pt")
     unified_v16_path = os.path.join(args.out_dir, "rv1_v16_unified.pt")
     unified_v15_path = os.path.join(args.out_dir, "rv1_v15_unified.pt")
     unified_compat_path = os.path.join(args.out_dir, "rv1_v14_unified.pt")
     payload = {
         "model": cpu_state,
         "schedule": DEFAULT_RD_SCHEDULE,
+        "unified_v17": True,
         "unified_v16": True,
         "unified_v15": True,
         "total_train_seconds": round(total_train_sec, 2),
     }
+    torch.save(payload, unified_v17_path)
     torch.save(payload, unified_v16_path)
     torch.save(payload, unified_v15_path)
     torch.save(payload, unified_compat_path)

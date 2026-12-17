@@ -712,6 +712,7 @@ def decode_nal_to_frame(
     need_half_rgb: bool = True,
     f_ref_hat: Optional[torch.Tensor] = None,
     color_space: str = "bt709",
+    use_gpu_idwt: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Decode binary RV1 v1.5 NAL unit with continuous variable-rate gain decoding, 3-wavefront SC-ChARM,
@@ -976,8 +977,10 @@ def decode_nal_to_frame(
     _commit_gpu()
     t_rans_base_ms = (time.perf_counter() - t_rans_base_0) * 1000.0
 
-    # 2. Lightweight Synthesis (71.8k params) + Conditional TCM H/8 State + CrossBandDetailPredictor (1.4k params)
-    # Fuse b_hat + d_base_t into a single contiguous GPU FP16->FP32 cast & CPU transfer (1 Metal sync, 0 extra copies!)
+    # 2. Lightweight Synthesis + Conditional TCM H/8 State + CrossBandDetailPredictor
+    # On CUDA/MPS with 4:2:0 detail (`det_ch == 3`), keep b_hat & d_base_t resident on GPU for GPU-iDWT (zero copy!)
+    # Default to L1-cached 8-thread C++ NEON iDWT (4.0 ms @ 4K on M3 Max); opt-in GPU-iDWT via use_gpu_idwt=True
+    gpu_idwt_active = bool(use_gpu_idwt and device.type in ("cuda", "mps") and det_ch == 3)
     t_synth_0 = time.perf_counter()
     if need_ll1_ref:
         dec_out, f_hat_t = codec.decoder.forward_with_tcm(r_hat_unscaled, tcm_ch=codec.motion.tcm_ch)
@@ -985,16 +988,21 @@ def decode_nal_to_frame(
         dec_out = codec.decoder(r_hat_unscaled)
         f_hat_t = None
     b_hat = b_pred + dec_out
+    d_base_t: Optional[torch.Tensor] = None
     d_base_pred_np: Optional[np.ndarray] = None
+    b_hat_np: Optional[np.ndarray] = None
     if needs_base_detail_prior:
         d_base_t = codec.detail_predictor(b_hat)
         if is_fused_detail_mode:
             d_base_t = d_base_t * 0.35
-        bd_cat = _gpu_to_f32_numpy(torch.cat([b_hat, d_base_t.reshape(1, 12, pad_h // 4, pad_w // 4)], dim=1))[0]
-        b_hat_np = bd_cat[:12]
-        d_base_pred_np = bd_cat[12:].reshape(3, pad_h // 2, pad_w // 2)
-    else:
+        if not gpu_idwt_active:
+            bd_cat = _gpu_to_f32_numpy(torch.cat([b_hat, d_base_t.reshape(1, 12, pad_h // 4, pad_w // 4)], dim=1))[0]
+            b_hat_np = bd_cat[:12]
+            d_base_pred_np = bd_cat[12:].reshape(3, pad_h // 2, pad_w // 2)
+    elif not gpu_idwt_active:
         b_hat_np = _gpu_to_f32_numpy(b_hat)[0]
+    if gpu_idwt_active:
+        _commit_gpu()
     t_synth_ms = (time.perf_counter() - t_synth_0) * 1000.0
 
     # 3. Collect Overlapped Detail rANS (+ Optional Y-Warped / Base-Prior Predictor & STC Verify)
@@ -1014,68 +1022,123 @@ def decode_nal_to_frame(
         warp_pred_np = warp_pred_future.result()
         t_rans_detail_ms += (time.perf_counter() - tw0) * 1000.0
 
-    if has_detail_stream:
-        if is_detail_inter and is_flow_warped_detail:
-            pred_detail = warp_pred_np
-        elif is_fused_detail_mode:
-            if d_base_pred_np is not None and warp_pred_np is not None:
-                np.add(d_base_pred_np, warp_pred_np, out=d_base_pred_np)
+    # 4. 2-Level Inverse LeGall 5/3 DWT + BT.709 / BT.2020-NCL RGB (GPU-Resident on CUDA/MPS, NEON C++ on CPU)
+    t_idwt_0 = time.perf_counter()
+    if gpu_idwt_active:
+        d_luma_gpu: Optional[torch.Tensor] = None
+        pred_gpu: Optional[torch.Tensor] = None
+        if not has_detail_stream:
+            d_luma_gpu = d_base_t
+        else:
+            if is_detail_inter and is_flow_warped_detail and warp_pred_np is not None:
+                pred_gpu = torch.from_numpy(warp_pred_np).unsqueeze(0).to(device=device, dtype=dtype)
+            elif is_fused_detail_mode:
+                if d_base_t is not None and warp_pred_np is not None:
+                    pred_gpu = d_base_t + torch.from_numpy(warp_pred_np).unsqueeze(0).to(device=device, dtype=dtype)
+                else:
+                    pred_gpu = (
+                        torch.from_numpy(warp_pred_np).unsqueeze(0).to(device=device, dtype=dtype)
+                        if warp_pred_np is not None
+                        else d_base_t
+                    )
+            elif not is_detail_inter:
+                pred_gpu = d_base_t
+
+            scales_t = torch.tensor(
+                [float(detail_step), float(detail_step), float(detail_step) * 1.35],
+                device=device,
+                dtype=dtype,
+            ).view(1, 3, 1, 1)
+            if q_detail_hat is not None:
+                q_det_t = torch.from_numpy(q_detail_hat).unsqueeze(0).to(device=device, dtype=dtype)
+                d_luma_gpu = q_det_t * scales_t
+                if pred_gpu is not None:
+                    d_luma_gpu = d_luma_gpu + pred_gpu
+            else:
+                d_luma_gpu = pred_gpu
+
+        rgb_hat, half_rgb, ll1_hat_full, ycbcr_full_t = codec.dwt.inverse_2level_gpu(
+            b_hat,
+            d_luma_gpu,
+            (orig_h, orig_w),
+            color_space=color_space,
+            need_half_rgb=need_half_rgb,
+            need_ycbcr_padded=need_ycbcr_ref,
+        )
+
+        # Compute reference DPB tensors ONLY on reference frames (0 cost on 50% non-referenced leaf P-frames!)
+        if need_ll1_ref and has_detail_stream and q_detail_hat is not None and pred_gpu is not None:
+            v_q = pred_gpu.float() / scales_t.float()
+            add_q = torch.where(v_q >= 0.0, v_q + 0.5, v_q - 0.5).to(torch.int32).cpu().numpy()[0]
+            q_detail_dpb = q_detail_hat + add_q
+        else:
+            q_detail_dpb = q_detail_hat
+
+        ycbcr_rec_np = _gpu_to_f32_numpy(ycbcr_full_t)[0] if (need_ycbcr_ref and ycbcr_full_t is not None) else None
+        ll1_hat_t = ll1_hat_full if need_ll1_ref else None
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        elif device.type == "mps":
+            torch.mps.synchronize()
+    else:
+        if has_detail_stream:
+            if is_detail_inter and is_flow_warped_detail:
+                pred_detail = warp_pred_np
+            elif is_fused_detail_mode:
+                if d_base_pred_np is not None and warp_pred_np is not None:
+                    np.add(d_base_pred_np, warp_pred_np, out=d_base_pred_np)
+                    pred_detail = d_base_pred_np
+                else:
+                    pred_detail = warp_pred_np if warp_pred_np is not None else d_base_pred_np
+            elif not is_detail_inter:
                 pred_detail = d_base_pred_np
             else:
-                pred_detail = warp_pred_np if warp_pred_np is not None else d_base_pred_np
-        elif not is_detail_inter:
-            pred_detail = d_base_pred_np
-        else:
-            pred_detail = None
+                pred_detail = None
 
-    # Note: When `need_ycbcr_ref=True`, C++ `inv_dwt_2level_v13_mt` updates `q_detail_hat` in place across
-    # 8 threads with `trunc(pred_detail / step +- 0.5)` at 0.0 ms extra cost!
-    if need_ll1_ref and (not need_ycbcr_ref) and has_detail_stream and q_detail_hat is not None and pred_detail is not None:
-        scales = np.array([detail_step, detail_step, detail_step * 1.35], dtype=np.float32)[:, None, None]
-        v = pred_detail / scales
-        q_detail_dpb = q_detail_hat + np.where(v >= 0.0, v + 0.5, v - 0.5).astype(np.int32)
-    else:
-        q_detail_dpb = q_detail_hat
+        if need_ll1_ref and (not need_ycbcr_ref) and has_detail_stream and q_detail_hat is not None and pred_detail is not None:
+            scales = np.array([detail_step, detail_step, detail_step * 1.35], dtype=np.float32)[:, None, None]
+            v = pred_detail / scales
+            q_detail_dpb = q_detail_hat + np.where(v >= 0.0, v + 0.5, v - 0.5).astype(np.int32)
+        else:
+            q_detail_dpb = q_detail_hat
 
-    # 4. L1-Cached 3-Row Sliding-Window ARM NEON 2-Level Inverse DWT + BT.709 / BT.2020-NCL RGB
-    t_idwt_0 = time.perf_counter()
-    use_ll1_f16 = (dtype == torch.float16)
-    is_bt2020 = (color_space == "bt2020")
-    rgb_np, half_np, ll1_np, ycbcr_rec_np = inv_dwt_2level_v13_mt(
-        b_hat_np,
-        q_detail_hat,
-        pred_detail,
-        float(detail_step),
-        CHROMA_DETAIL_SCALE,
-        pad_h,
-        pad_w,
-        orig_h,
-        orig_w,
-        need_half_rgb=need_half_rgb and (not is_bt2020),
-        need_ll1=need_ll1_ref or (need_half_rgb and is_bt2020),
-        need_ycbcr_padded=need_ycbcr_ref or is_bt2020,
-        ll1_f16=use_ll1_f16 and (not (need_half_rgb and is_bt2020)),
-        detail_channels=det_ch,
-    )
-    if is_bt2020 and ycbcr_rec_np is not None:
-        yc_crop = torch.from_numpy(ycbcr_rec_np[:, :orig_h, :orig_w]).unsqueeze(0).float()
-        rgb_hat = torch.clamp(ycbcr_to_rgb(yc_crop, color_space="bt2020"), 0.0, 1.0)
-        if need_half_rgb and ll1_np is not None:
-            ll1_crop = torch.from_numpy(ll1_np[:, : (orig_h + 1) // 2, : (orig_w + 1) // 2]).unsqueeze(0).float()
-            half_rgb = torch.clamp(ycbcr_to_rgb(ll1_crop, color_space="bt2020"), 0.0, 1.0)
+        use_ll1_f16 = (dtype == torch.float16)
+        is_bt2020 = (color_space == "bt2020")
+        rgb_np, half_np, ll1_np, ycbcr_rec_np = inv_dwt_2level_v13_mt(
+            b_hat_np,
+            q_detail_hat,
+            pred_detail,
+            float(detail_step),
+            CHROMA_DETAIL_SCALE,
+            pad_h,
+            pad_w,
+            orig_h,
+            orig_w,
+            need_half_rgb=need_half_rgb and (not is_bt2020),
+            need_ll1=need_ll1_ref or (need_half_rgb and is_bt2020),
+            need_ycbcr_padded=need_ycbcr_ref or is_bt2020,
+            ll1_f16=use_ll1_f16 and (not (need_half_rgb and is_bt2020)),
+            detail_channels=det_ch,
+        )
+        if is_bt2020 and ycbcr_rec_np is not None:
+            yc_crop = torch.from_numpy(ycbcr_rec_np[:, :orig_h, :orig_w]).unsqueeze(0).float()
+            rgb_hat = torch.clamp(ycbcr_to_rgb(yc_crop, color_space="bt2020"), 0.0, 1.0)
+            if need_half_rgb and ll1_np is not None:
+                ll1_crop = torch.from_numpy(ll1_np[:, : (orig_h + 1) // 2, : (orig_w + 1) // 2]).unsqueeze(0).float()
+                half_rgb = torch.clamp(ycbcr_to_rgb(ll1_crop, color_space="bt2020"), 0.0, 1.0)
+            else:
+                half_rgb = None
+            if not need_ycbcr_ref:
+                ycbcr_rec_np = None
         else:
-            half_rgb = None
-        if not need_ycbcr_ref:
-            ycbcr_rec_np = None
-    else:
-        rgb_hat = torch.from_numpy(rgb_np).unsqueeze(0)
-        half_rgb = torch.from_numpy(half_np).unsqueeze(0).float() if half_np is not None else None
-    ll1_hat_t = None
-    if need_ll1_ref and ll1_np is not None:
-        if use_ll1_f16 and ll1_np.dtype == np.float16:
-            ll1_hat_t = torch.from_numpy(ll1_np).unsqueeze(0).to(device=device)
-        else:
-            ll1_hat_t = torch.from_numpy(ll1_np).unsqueeze(0).to(dtype=dtype, device=device)
+            rgb_hat = torch.from_numpy(rgb_np).unsqueeze(0)
+            half_rgb = torch.from_numpy(half_np).unsqueeze(0).float() if half_np is not None else None
+        ll1_hat_t = None
+        if need_ll1_ref and ll1_np is not None:
+            if use_ll1_f16 and ll1_np.dtype == np.float16:
+                ll1_hat_t = torch.from_numpy(ll1_np).unsqueeze(0).to(device=device)
+            else:
+                ll1_hat_t = torch.from_numpy(ll1_np).unsqueeze(0).to(dtype=dtype, device=device)
 
     t_idwt_ms = (time.perf_counter() - t_idwt_0) * 1000.0
     t_total_ms = (time.perf_counter() - t_total_0) * 1000.0

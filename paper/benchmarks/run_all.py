@@ -104,11 +104,11 @@ class PixelSpaceSynthesisDecoder(nn.Module):
 
 
 def resolve_unified_ckpt(ckpt_dir: str) -> str:
-    for fname in ("rv1_v16_unified.pt", "rv1_v15_unified.pt", "rv1_v14_unified.pt"):
+    for fname in ("rv1_v17_unified.pt", "rv1_v16_unified.pt", "rv1_v15_unified.pt", "rv1_v14_unified.pt"):
         p = os.path.join(ckpt_dir, fname)
         if os.path.isfile(p):
             return p
-    raise FileNotFoundError(f"Unified checkpoint rv1_v16_unified.pt not found in {ckpt_dir}")
+    raise FileNotFoundError(f"Unified checkpoint rv1_v17_unified.pt not found in {ckpt_dir}")
 
 
 def load_unified_codec(ckpt_dir: str, device: torch.device, dtype: torch.dtype = torch.float32) -> Tuple[ResoaV1Codec, str]:
@@ -802,6 +802,8 @@ def run_empirical_vram_and_e2e_latency(
     test_video_dir: str,
     test_video_4k_dir: str,
     device: torch.device,
+    use_trt: bool = False,
+    use_gpu_idwt: Optional[bool] = None,
 ) -> Dict[str, Any]:
     print("\n=== Experiment 2: Empirical GPU Memory (MPS/CUDA) & TRUE Native 3840x2160 4K Camera Decode ===")
     codec, ckpt_path = load_unified_codec(ckpt_dir, device, dtype=torch.float32)
@@ -895,6 +897,10 @@ def run_empirical_vram_and_e2e_latency(
 
     codec_fp16, _ = load_unified_codec(ckpt_dir, device, dtype=torch.float16)
     codec_fp16.default_q_level = q_base
+    trt_enabled = False
+    if use_trt and device.type == "cuda":
+        from rv1_trt import accelerate_codec_tensorrt
+        trt_enabled = accelerate_codec_tensorrt(codec_fp16, pad_hw=(2176, 3840), cache_dir=os.path.join(ckpt_dir, "trt_cache"))
 
     e2e_rows = []
     for label, H, W, src_clip, src_desc in [
@@ -925,7 +931,7 @@ def run_empirical_vram_and_e2e_latency(
         # Warmup ring buffers & GPU kernels (3 iterations)
         for _ in range(3):
             dec_i = decode_nal_to_frame(
-                codec_fp16, nal_i, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk, need_ycbcr_ref=True, need_half_rgb=False
+                codec_fp16, nal_i, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk, need_ycbcr_ref=True, need_half_rgb=False, use_gpu_idwt=use_gpu_idwt
             )
             _ = decode_nal_to_frame(
                 codec_fp16, nal_p, y_ref_hat=dec_i["y_hat"], f_ref_hat=dec_i["f_hat"],
@@ -935,6 +941,7 @@ def run_empirical_vram_and_e2e_latency(
                 ref_frame_digest=dec_i["provenance_digest"],
                 need_ll1_ref=is_gop_reference_frame(1, gop_size=32),
                 need_half_rgb=False,
+                use_gpu_idwt=use_gpu_idwt,
             )
         if device.type == "cuda":
             torch.cuda.synchronize(device)
@@ -945,7 +952,7 @@ def run_empirical_vram_and_e2e_latency(
         i_timings, p_timings = [], []
         for _ in range(7):
             di = decode_nal_to_frame(
-                codec_fp16, nal_i, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk, need_ycbcr_ref=True, need_half_rgb=False
+                codec_fp16, nal_i, pqc_kem_sk=kem_sk, pqc_dsa_pk=dsa_pk, need_ycbcr_ref=True, need_half_rgb=False, use_gpu_idwt=use_gpu_idwt
             )
             assert di["provenance_verified"] is True
             i_timings.append(di["timings_ms"])
@@ -957,6 +964,7 @@ def run_empirical_vram_and_e2e_latency(
                 ref_frame_digest=di["provenance_digest"],
                 need_ll1_ref=is_gop_reference_frame(1, gop_size=32),
                 need_half_rgb=False,
+                use_gpu_idwt=use_gpu_idwt,
             )
             assert dp["provenance_verified"] is True
             p_timings.append(dp["timings_ms"])
@@ -1080,6 +1088,8 @@ def run_empirical_vram_and_e2e_latency(
         "gpu_name": gpu_name,
         "is_true_native_4k_footage": is_true_native_4k,
         "jetson_agx_orin_hardware_executed": bool(device.type == "cuda" and "orin" in gpu_name.lower()),
+        "gpu_idwt_enabled": bool((device.type in ("cuda", "mps")) if use_gpu_idwt is None else use_gpu_idwt),
+        "tensorrt_fp16_enabled": trt_enabled,
         "empirical_vram_fp16": vram_rows,
         "end_to_end_real_decode": e2e_rows,
         "native_4k_multiframe_eval": native_4k_rd_clips,
@@ -1328,6 +1338,8 @@ def main():
         action="store_true",
         help="Run only Experiment 2 (Empirical GPU VRAM + Native 3840x2160 4K Decode Kill-Line)",
     )
+    parser.add_argument("--trt", action="store_true", help="Enable TensorRT FP16 engine acceleration on CUDA/Orin")
+    parser.add_argument("--no-gpu-idwt", action="store_true", help="Disable GPU-resident 2-level iDWT (force CPU NEON iDWT)")
     args = parser.parse_args()
 
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
@@ -1342,23 +1354,26 @@ def main():
     else:
         device = torch.device("cpu")
 
-    print(f"[RV1 v1.6 Empirical Benchmarks] device={device}")
+    use_gpu_idwt = False if args.no_gpu_idwt else None
+    print(f"[RV1 v1.7 Empirical Benchmarks] device={device} trt={args.trt} gpu_idwt={use_gpu_idwt}")
 
     if args.orin_4k_only:
-        exp2 = run_empirical_vram_and_e2e_latency(args.ckpt_dir, args.test_video_dir, args.test_video_4k_dir, device)
+        exp2 = run_empirical_vram_and_e2e_latency(
+            args.ckpt_dir, args.test_video_dir, args.test_video_4k_dir, device, use_trt=args.trt, use_gpu_idwt=use_gpu_idwt
+        )
         row_4k = next(r for r in exp2["end_to_end_real_decode"] if r["width"] == 3840)
         p_ms = row_4k["pframe_decode_ms"]["total_end_to_end_ms"]
         verdict = "PASS (<= 33.33 ms)" if p_ms <= 33.33 else "FAIL (> 33.33 ms)"
         print(f"\n[4K Kill-Line Verdict on {exp2['gpu_name']}] Native 3840x2160 P-frame = {p_ms:.2f} ms -> {verdict}")
         with open(args.out_json, "w") as f:
-            json.dump({"version": "1.6-tcm-latentrdo-webgpu-wasm", "exp2_empirical_vram_and_latency": exp2}, f, indent=2)
+            json.dump({"version": "1.7-orin-30fps-gpuidwt", "exp2_empirical_vram_and_latency": exp2}, f, indent=2)
         return
 
     results = {
-        "version": "1.6-tcm-latentrdo-webgpu-wasm",
+        "version": "1.7-orin-30fps-gpuidwt",
         "exp1_rd_comparison": run_rd_benchmark(args.ckpt_dir, args.test_video_dir, device, args.fig_dir),
         "exp2_empirical_vram_and_latency": run_empirical_vram_and_e2e_latency(
-            args.ckpt_dir, args.test_video_dir, args.test_video_4k_dir, device
+            args.ckpt_dir, args.test_video_dir, args.test_video_4k_dir, device, use_trt=args.trt, use_gpu_idwt=use_gpu_idwt
         ),
         "exp3_pqc_overhead": run_pqc_overhead_benchmark(args.ckpt_dir, args.test_video_dir, device),
         "exp4_security_audit": run_security_audit(args.ckpt_dir, args.test_video_dir, device),
