@@ -434,6 +434,9 @@ def main():
             *list(model.detail_predictor.parameters()),
             *list(model.motion.tcm_ent_proj.parameters()),
             *list(model.motion.tcm_base_head.parameters()),
+            *list(model.motion.tcm_offset_head.parameters()),
+            *list(model.decoder.tcm_synth_fuse.parameters()),
+            *list(model.context.prior_spatial.parameters()),
         ]
         cal_ids = {id(p) for p in cal_params}
         for p in model.parameters():

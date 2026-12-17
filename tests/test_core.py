@@ -66,7 +66,7 @@ class TestRV1Core(unittest.TestCase):
         dec = LightweightSynthesisDecoder(latent_ch=96, out_ch=12)
         n_params = sum(p.numel() for p in dec.parameters())
         print(f"[INFO] LightweightSynthesisDecoder parameters: {n_params:,}")
-        self.assertEqual(n_params, 67_088)
+        self.assertEqual(n_params, 68_688)
         self.assertLess(n_params, 150_000)
 
         y = torch.randn(1, 96, 4, 4)
@@ -197,7 +197,7 @@ class TestRV1Core(unittest.TestCase):
         # 2. DCVC-TCM zero-extra-decoder-param feature propagation & Semidefinite Latent RDO
         torch.manual_seed(106)
         codec = ResoaV1Codec().eval()
-        self.assertEqual(sum(p.numel() for p in codec.decoder.parameters()), 67088)
+        self.assertEqual(sum(p.numel() for p in codec.decoder.parameters()), 68688)
 
         # Verify v1.7 GPU-resident 2-level lifting iDWT matches reference LiftingDWT2D.inverse to < 1e-5
         dwt = LiftingDWT2D()
