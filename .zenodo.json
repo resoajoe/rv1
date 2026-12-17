@@ -1,13 +1,13 @@
 {
   "title": "Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming",
-  "description": "Open-source, clean-room wavelet-conditioned unified variable-rate neural video codec (v1.6.0) with a committed unified checkpoint (checkpoints/rv1_v16_unified.pt), DCVC-TCM temporal feature propagation (0 extra decoder parameters; 71,824-param synthesis decoder + 1,428-param CrossBandDetailPredictor = 73,252 params / 146.5 KB FP16), encoder-only Semidefinite Latent RDO, 16.0x lower measured FP16 decoder GPU memory (63.75 MB @ 4K, 255.0 MB @ 8K vs. 1,020 MB / 4,080 MB pixel-space baseline), pure NIST FIPS-202 SHAKE-256 selective encryption (+1 B / +0.008% overhead, zero SplitMix64 PRNGs), barrier-synchronized race-free multi-threaded C++ DPB iDWT, 10-bit BT.2020-PQ HDR signaling, full-stack WebGPU Compute (23 WGSL shaders) + freestanding WebAssembly SIMD browser playback (20.04 ms/frame = 49.9 fps on Apple Metal-3 with in-browser ML-KEM-768 and ML-DSA-65 verification and <=3-slot ring-buffer DPB), and honest equal-quality 5-codec benchmarks across 4 held-out Xiph clips x 32-frame GOPs (5.59x equal-PSNR / 4.88x equal-VMAF / 3.90x equal-MS-SSIM BPP vs. SVT-AV1 over a 4.35 dB overlap band) plus true native 3840x2160 4K camera timing (37.8-38.6 ms/frame on M3 Max; turnkey CUDA script included for pending NVIDIA Jetson AGX Orin validation).",
+  "description": "Open-source, clean-room wavelet-conditioned unified variable-rate neural video codec (v1.7.0) with a committed Colab L4 unified checkpoint (checkpoints/rv1_v17_unified.pt trained on 29 disjoint Xiph 1080p/4K clips), slimmed Orin-30fps H/4 & H/8 architecture (67,088-param synthesis decoder + 264-param CrossBandDetailPredictor = 67,352 params / 134.7 KB FP16) + optional TensorRT FP16 engine support (python/rv1_trt.py), DCVC-TCM temporal feature propagation, encoder-only Semidefinite Latent RDO, 16.0x lower measured FP16 decoder GPU memory (63.75 MB M3 / 63.94 MB Orin @ 4K, 255.0 MB @ 8K vs. 1,020 MB / 4,080 MB pixel-space baseline), pure NIST FIPS-202 SHAKE-256 selective encryption (+0.000% / 0 B overhead), barrier-synchronized race-free multi-threaded C++ DPB iDWT, 10-bit BT.2020-PQ HDR signaling, full-stack WebGPU Compute (23 WGSL shaders) + freestanding WebAssembly SIMD browser playback (21.27 ms/frame = 47.0 fps on Apple Metal-3 with in-browser ML-KEM-768 and ML-DSA-65 verification and <=3-slot ring-buffer DPB), true native 3840x2160 4K camera decode at 27.97 ms (35.8 fps) P-frame / 29.10 ms (34.4 fps) I-frame on M3 Max (with candid physical Jetson AGX Orin v1.6.0 65.73 ms FAIL readout and v1.7 --trt runner), and honest equal-quality 5-codec benchmarks across 4 held-out Xiph clips x 32-frame GOPs (4.81x equal-PSNR / 4.43x equal-VMAF / 3.57x equal-MS-SSIM BPP vs. SVT-AV1 over a 5.15 dB overlap band; 2.82x vs. x264).",
   "creators": [
     {
       "name": "Cox, Joe",
       "affiliation": "Resoa Project"
     }
   ],
-  "version": "1.6.0",
+  "version": "1.7.0",
   "license": "apache-2.0",
   "upload_type": "software",
   "access_right": "open",
@@ -26,6 +26,7 @@
     "rANS",
     "WebGPU",
     "WebAssembly SIMD",
+    "TensorRT",
     "4K video",
     "8K video"
   ]
