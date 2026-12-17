@@ -368,14 +368,24 @@ class AnalysisEncoder(nn.Module):
         self.tcm_enc_fuse = nn.Conv2d(tcm_ch, 128, kernel_size=1)
         nn.init.zeros_(self.tcm_enc_fuse.weight)
         nn.init.zeros_(self.tcm_enc_fuse.bias)
+        # v2.1 asymmetric encoder-only extra capacity (0.00 ms decode cost, zero-init conv2 -> identity at ep 0)
+        self.extra_h8 = GatedConvBlock(128)
+        self.extra_h16 = GatedConvBlock(latent_ch)
+        nn.init.zeros_(self.extra_h8.conv2.weight)
+        nn.init.zeros_(self.extra_h8.conv2.bias)
+        nn.init.zeros_(self.extra_h16.conv2.weight)
+        nn.init.zeros_(self.extra_h16.conv2.bias)
 
     def forward(self, x_cond: torch.Tensor, f_warp_h8: Optional[torch.Tensor] = None) -> torch.Tensor:
         h = self.net[0](x_cond)
         if f_warp_h8 is not None:
             h = h + self.tcm_enc_fuse(f_warp_h8)
-        for layer in self.net[1:]:
+        for layer in self.net[1:4]:
             h = layer(h)
-        return h
+        h = self.extra_h8(h)
+        for layer in self.net[4:]:
+            h = layer(h)
+        return self.extra_h16(h)
 
 
 class DepthwiseResBlock(nn.Module):
@@ -591,6 +601,10 @@ class QuantizedLatentMotionCodec(nn.Module):
             nn.GELU(),
             nn.Conv2d(64, motion_ch, kernel_size=3, stride=2, padding=1),  # H/32
         )
+        # v2.1 encoder-only extra motion capacity at H/32 (0.00 ms decode cost, zero-init -> identity at ep 0)
+        self.m_a_extra = GatedConvBlock(motion_ch)
+        nn.init.zeros_(self.m_a_extra.conv2.weight)
+        nn.init.zeros_(self.m_a_extra.conv2.bias)
         # Motion synthesizer mapping v_hat [B, 32, H/32, W/32] -> H/16 feature `h16` (for free H/16 entropy context!) -> H/4
         self.ms_stage1 = nn.Sequential(
             nn.Conv2d(motion_ch, 64 * 4, kernel_size=3, padding=1),
@@ -731,7 +745,7 @@ class QuantizedLatentMotionCodec(nn.Module):
         df_h4 = self.fine_flow(torch.cat([curr_d2, warped_coarse, curr_d2 - warped_coarse, fc_h4], dim=1))
         f_fine = fc_h4 + df_h4
         warped_fine = self.warp_latent(ref_d2, f_fine)
-        return self.m_a(torch.cat([curr_d2, warped_fine, curr_d2 - warped_fine, f_fine], dim=1))
+        return self.m_a_extra(self.m_a(torch.cat([curr_d2, warped_fine, curr_d2 - warped_fine, f_fine], dim=1)))
 
     def decode_stage1(self, v_hat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Fast H/32 -> H/16 motion stage emitting temporal entropy context (<0.3 ms at 4K)."""
