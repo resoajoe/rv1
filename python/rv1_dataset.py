@@ -162,7 +162,14 @@ class ExternalVideoDataset(Dataset):
     half/broadcast scale (1024x576) with hierarchical temporal stride sampling dt in {1, 2, 4}.
     """
 
-    def __init__(self, video_dir: str, clip_len: int = 5, patch_size: int = 256, samples_per_epoch: int = 160):
+    def __init__(
+        self,
+        video_dir: str,
+        clip_len: int = 5,
+        patch_size: int = 256,
+        samples_per_epoch: int = 160,
+        max_frames_per_clip: int = 160,
+    ):
         self.files: List[str] = []
         for ext in ("*.mp4", "*.mkv", "*.mov", "*.y4m"):
             self.files.extend(sorted(glob.glob(os.path.join(video_dir, ext))))
@@ -172,17 +179,28 @@ class ExternalVideoDataset(Dataset):
         self.patch_size = patch_size
         self.samples_per_epoch = samples_per_epoch
 
+        # Auto-cap cached frames per clip when loading large corpora (50-300+ clips) to keep RAM bounded
+        eff_max_frames = max_frames_per_clip
+        if len(self.files) > 80:
+            eff_max_frames = min(eff_max_frames, max(clip_len * 2 + 4, 40))
+        elif len(self.files) > 40:
+            eff_max_frames = min(eff_max_frames, max(clip_len * 3, 64))
+
         self.videos: List[np.ndarray] = []
         for path in self.files:
             cap = cv2.VideoCapture(path)
             frames_full = []
             frames_mid = []
-            while len(frames_full) < 160:
+            while len(frames_full) < eff_max_frames:
                 ok, bgr = cap.read()
                 if not ok:
                     break
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                frames_full.append(rgb)
+                # Cap >1080p frames to 1080p in RAM cache so 4K training clips don't OOM host RAM
+                if rgb.shape[0] > 1080 and rgb.shape[1] > 1920:
+                    rgb = cv2.resize(rgb, (1920, 1080), interpolation=cv2.INTER_AREA)
+                if rgb.shape[0] >= patch_size and rgb.shape[1] >= patch_size:
+                    frames_full.append(rgb)
                 if rgb.shape[0] >= 720 and rgb.shape[1] >= 1280 and patch_size <= 576:
                     frames_mid.append(cv2.resize(rgb, (1024, 576), interpolation=cv2.INTER_AREA))
             cap.release()
@@ -199,8 +217,8 @@ class ExternalVideoDataset(Dataset):
     def __getitem__(self, idx: int) -> torch.Tensor:
         vid = self.videos[idx % len(self.videos)]
         T, H, W, _ = vid.shape
-        # Sample temporal stride dt in {1, 1, 2, 4} matching hierarchical 32-frame GOP hops
-        dt_choices = [1, 1, 2, 4]
+        # For long-GOP clips (>=12f), dyadic GOP references already cover dt in {1,2,4,8}; sample contiguous mostly
+        dt_choices = [1, 1, 1, 2] if self.clip_len >= 12 else [1, 1, 2, 4]
         dt = dt_choices[int(np.random.randint(0, len(dt_choices)))]
         span = (self.clip_len - 1) * dt + 1
         if span > T:
