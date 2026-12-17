@@ -166,13 +166,13 @@ VP9 \texttt{c4, crf 57--23} & 0.044--0.543 & 29.30--37.36 & 0.940--0.990 & 69.3-
 x265 \texttt{med, crf 40--22} & 0.021--0.268 & 27.30--34.83 & 0.903--0.985 & 51.1--97.9 & 1.45$\times$ (+45.3\%) \\
 x264 \texttt{med, crf 40--22} & 0.026--0.288 & 26.59--34.85 & 0.884--0.985 & 44.5--98.1 & 1.68$\times$ (+68.5\%) \\
 \midrule
-RV1 \texttt{q0\_low} ($q=0.0$) & 0.1634 & 29.54 & 0.9559 & 71.5 & \textbf{4.06$\times$}$^\ast$ \\
-RV1 \texttt{q1\_medlow} ($q=1.0$) & 0.2414 & 31.05 & 0.9708 & 83.9 & (+304.7\% PSNR) \\
-RV1 \texttt{q2\_med} ($q=2.0$) & 0.4247 & 33.00 & 0.9818 & 95.2 & \textbf{3.75$\times$ VMAF} \\
-RV1 \texttt{q3\_high} ($q=2.7$) & 0.6104 & 34.42 & 0.9863 & 97.6 & \textbf{3.07$\times$ SSIM} \\
-RV1 \texttt{q4\_uhigh} ($q=3.0$) & 0.7208 & 35.15 & 0.9878 & 97.9 & 2.85$\times$ x265 / 2.46$\times$ x264 \\
+RV1 \texttt{q0\_low} ($q=0.0$) & 0.1525 & 29.74 & 0.9574 & 73.3 & \textbf{3.60$\times$}$^\ast$ \\
+RV1 \texttt{q1\_medlow} ($q=1.0$) & 0.2222 & 31.22 & 0.9715 & 85.0 & (+258.9\% PSNR) \\
+RV1 \texttt{q2\_med} ($q=2.0$) & 0.3902 & 33.03 & 0.9816 & 95.4 & \textbf{3.28$\times$ VMAF} \\
+RV1 \texttt{q3\_high} ($q=2.7$) & 0.5686 & 34.47 & 0.9859 & 97.6 & \textbf{2.80$\times$ SSIM} \\
+RV1 \texttt{q4\_uhigh} ($q=3.0$) & 0.6783 & 35.22 & 0.9874 & 98.0 & 2.55$\times$ x265 / 2.21$\times$ x264 \\
 \bottomrule
-\multicolumn{6}{l}{\tiny $^\ast$1 committed checkpoint; exact equal-PSNR ratio over $5.61\text{ dB}$ overlap ($29.54\text{--}35.15\text{ dB}$); $2.00\times$ vs. x264 MS-SSIM.}
+\multicolumn{6}{l}{\tiny $^\ast$1 committed checkpoint (208-clip FineVideo+Xiph); $5.48\text{ dB}$ overlap; $1.99\times$ VMAF / $1.82\times$ MS-SSIM vs. x264.}
 \end{tabular}
 \end{table}
 
