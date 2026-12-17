@@ -91,6 +91,7 @@ def export_full_client_to_webgpu(
         "motion.ms_stage2.",
         "motion.warp_refine.",
         "motion.tcm_ent_proj.",
+        "motion.tcm_offset_head.",
         "motion.tcm_base_head.",
         "motion.v_log_scale",
         "z_mean",

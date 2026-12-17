@@ -2050,7 +2050,44 @@ function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeigh
   const hasTcm = Boolean(fRefHat && clientWeights["motion.tcm_ent_proj.0.weight"] && clientWeights["motion.tcm_base_head.0.weight"]);
   if (hasTcm) {
     const flowH8 = downsampleFlow4xTcm(flowHalf, h2, w2);
-    fWarpH8 = warpLatentBorder(fRefHat, 24, h8, w8, flowH8);
+    if (clientWeights["motion.tcm_offset_head.0.weight"]) {
+      const offMid = conv1x1(
+        h16, 64, 32, yH, yW,
+        clientWeights["motion.tcm_offset_head.0.weight"].data,
+        clientWeights["motion.tcm_offset_head.0.bias"].data,
+        1
+      );
+      const offUp = conv1x1(
+        offMid, 32, 48, yH, yW,
+        clientWeights["motion.tcm_offset_head.2.weight"].data,
+        clientWeights["motion.tcm_offset_head.2.bias"].data,
+        0
+      );
+      const off = pixelShuffle2x(offUp, 12, yH, yW);
+      const hw8 = h8 * w8;
+      fWarpH8 = new Float32Array(24 * hw8);
+      const flowG = new Float32Array(2 * hw8);
+      for (let g = 0; g < 4; g++) {
+        const dxBase = (g * 2) * hw8;
+        const dyBase = (g * 2 + 1) * hw8;
+        const gateBase = (8 + g) * hw8;
+        for (let i = 0; i < hw8; i++) {
+          flowG[i] = flowH8[i] + Math.tanh(off[dxBase + i]) * 4.0;
+          flowG[hw8 + i] = flowH8[hw8 + i] + Math.tanh(off[dyBase + i]) * 4.0;
+        }
+        const fSub = fRefHat.subarray(g * 6 * hw8, (g + 1) * 6 * hw8);
+        const wSub = warpLatentBorder(fSub, 6, h8, w8, flowG);
+        for (let c = 0; c < 6; c++) {
+          const dstOff = (g * 6 + c) * hw8;
+          const srcOff = c * hw8;
+          for (let i = 0; i < hw8; i++) {
+            fWarpH8[dstOff + i] = wSub[srcOff + i] * (1.0 + 0.5 * Math.tanh(off[gateBase + i]));
+          }
+        }
+      }
+    } else {
+      fWarpH8 = warpLatentBorder(fRefHat, 24, h8, w8, flowH8);
+    }
     const tcmMid = conv3x3DenseStride2Gelu(
       fWarpH8, 24, 32, h8, w8,
       clientWeights["motion.tcm_ent_proj.0.weight"].data,
@@ -2150,7 +2187,7 @@ function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeigh
   for (let i = 0; i < hw4; i++) {
     bPred[i] += (1.0 - alpha[i]) * 0.5;
   }
-  return { bPred, flowHalf, tempEntCtx };
+  return { bPred, flowHalf, tempEntCtx, fWarpH8 };
 }
 
 export function runCrossBandDetailPredictorCpu(bHat, padH, padW, clientWeights) {
@@ -2246,6 +2283,7 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   let bPred = null;
   let flowHalf = null;
   let tempEntCtx = null;
+  let fWarpH8 = null;
   if (parsed.hasMotion && parsed.segMotion.length > 0) {
     if (!ll1Ref) {
       throw new Error(`P-frame ${parsed.frameIdx} requires causal GOP reference frame ${parsed.refIdx} LL1 buffer`);
@@ -2263,6 +2301,7 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
     bPred = mot.bPred;
     flowHalf = mot.flowHalf;
     tempEntCtx = mot.tempEntCtx;
+    fWarpH8 = mot.fWarpH8 || null;
   }
 
   // 2. Hyperprior Synthesis hyper.h_s: [64, H/64, W/64] -> [144, H/16, W/16]
@@ -2285,12 +2324,20 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   if (tempEntCtx) {
     phiPlusCtx.set(tempEntCtx, 144 * yHw);
   }
-  const psi = conv1x1(
+  let psi = conv1x1(
     phiPlusCtx, 192, 128, yH, yW,
     clientWeights["context.prior_fuse.0.weight"].data,
     clientWeights["context.prior_fuse.0.bias"].data,
     1
   );
+  if (clientWeights["context.prior_spatial.dw.weight"]) {
+    psi = resBlockCpu(
+      psi, 128, yH, yW,
+      clientWeights["context.prior_spatial.dw.weight"].data,
+      clientWeights["context.prior_spatial.pw.weight"].data,
+      clientWeights["context.prior_spatial.pw.bias"].data
+    );
+  }
 
   // 3. 3-Wavefront SC-ChARM Spatial-Channel Context & Fused Checkerboard rANS
   const anchorDv = new DataView(parsed.segAnchor.buffer, parsed.segAnchor.byteOffset, parsed.segAnchor.byteLength);
@@ -2534,6 +2581,7 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
     yHat,
     bPred,
     flowHalf,
+    fWarpH8,
     qDetail,
     warpPred3,
     isDetailInter,
@@ -2654,8 +2702,18 @@ export function synthesizeAndReconstructCpu(
     64, h16, w16
   );
 
+  const fWarpH8 = extra.fWarpH8 || null;
   const h8 = h16 * 2;
   const w8 = w16 * 2;
+  if (fWarpH8 && clientWeights["decoder.tcm_synth_fuse.weight"]) {
+    const tcmSynth = conv1x1(
+      fWarpH8, 24, 64, h8, w8,
+      clientWeights["decoder.tcm_synth_fuse.weight"].data,
+      clientWeights["decoder.tcm_synth_fuse.bias"].data,
+      0
+    );
+    for (let i = 0; i < h.length; i++) h[i] += tcmSynth[i];
+  }
   h = resBlockCpu(h, 64, h8, w8, clientWeights["decoder.res2a.dw.weight"].data, clientWeights["decoder.res2a.pw.weight"].data, clientWeights["decoder.res2a.pw.bias"].data);
   h = resBlockCpu(h, 64, h8, w8, clientWeights["decoder.res2b.dw.weight"].data, clientWeights["decoder.res2b.pw.weight"].data, clientWeights["decoder.res2b.pw.bias"].data);
   if (clientWeights["decoder.res2c.dw.weight"]) {
