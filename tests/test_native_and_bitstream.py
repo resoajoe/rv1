@@ -62,7 +62,7 @@ class TestNativeAndBitstream(unittest.TestCase):
         self.assertEqual(len(sig), 3309)
         self.assertTrue(ok)
         self.assertFalse(bad)
-        print(f"[INFO] Real OpenSSL 3.6.3 ML-KEM-768 total={t_kem:.3f}ms, ML-DSA-65 total={t_dsa:.3f}ms")
+        print(f"[INFO] Real OpenSSL 3.5+ EVP ML-KEM-768 total={t_kem:.3f}ms, ML-DSA-65 total={t_dsa:.3f}ms")
 
     def test_rans_gaussian_and_sparse_bit_exact(self):
         rng = np.random.default_rng(99)

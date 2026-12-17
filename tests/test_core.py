@@ -66,7 +66,7 @@ class TestRV1Core(unittest.TestCase):
         dec = LightweightSynthesisDecoder(latent_ch=96, out_ch=12)
         n_params = sum(p.numel() for p in dec.parameters())
         print(f"[INFO] LightweightSynthesisDecoder parameters: {n_params:,}")
-        self.assertEqual(n_params, 71_824)
+        self.assertEqual(n_params, 67_088)
         self.assertLess(n_params, 150_000)
 
         y = torch.randn(1, 96, 4, 4)
@@ -163,10 +163,10 @@ class TestRV1Core(unittest.TestCase):
         self.assertEqual(tuple(out0["d_base_pred"].shape), (1, 3, 64, 64))
 
     def test_v15_cross_band_detail_predictor_and_rdoq(self):
-        det_pred = CrossBandDetailPredictor(base_ch=12, feat_ch=24, det_ch=3)
+        det_pred = CrossBandDetailPredictor(base_ch=12, det_ch=3)
         n_det = sum(p.numel() for p in det_pred.parameters())
-        self.assertEqual(n_det, 1_428)
-        self.assertLess(71_824 + n_det, 150_000)
+        self.assertEqual(n_det, 264)
+        self.assertLess(67_088 + n_det, 150_000)
 
         b_hat = torch.randn(1, 12, 16, 16)
         d_pred = det_pred(b_hat)
@@ -197,7 +197,20 @@ class TestRV1Core(unittest.TestCase):
         # 2. DCVC-TCM zero-extra-decoder-param feature propagation & Semidefinite Latent RDO
         torch.manual_seed(106)
         codec = ResoaV1Codec().eval()
-        self.assertEqual(sum(p.numel() for p in codec.decoder.parameters()), 71824)
+        self.assertEqual(sum(p.numel() for p in codec.decoder.parameters()), 67088)
+
+        # Verify v1.7 GPU-resident 2-level lifting iDWT matches reference LiftingDWT2D.inverse to < 1e-5
+        dwt = LiftingDWT2D()
+        b_rand = torch.randn(1, 12, 32, 32)
+        d_luma = torch.randn(1, 3, 64, 64)
+        rgb_g, half_g, ll1_g, yc_g = dwt.inverse_2level_gpu(b_rand, d_luma, (120, 124), need_half_rgb=True, need_ycbcr_padded=True)
+        ll1_ref = dwt.inverse(*b_rand.chunk(4, dim=1))
+        zc = torch.zeros(1, 2, 64, 64)
+        yc_ref = dwt.inverse(ll1_ref, torch.cat([d_luma[:, 0:1], zc], dim=1), torch.cat([d_luma[:, 1:2], zc], dim=1), torch.cat([d_luma[:, 2:3], zc], dim=1))
+        rgb_ref = torch.clamp(ycbcr_to_rgb(unpad_frame(yc_ref, (120, 124))), 0.0, 1.0)
+        self.assertLess(float((ll1_g - ll1_ref).abs().max()), 1e-5)
+        self.assertLess(float((yc_g - yc_ref).abs().max()), 1e-5)
+        self.assertLess(float((rgb_g - rgb_ref).abs().max()), 1e-5)
 
         f0 = torch.rand(1, 3, 128, 128)
         f1 = torch.clamp(f0 + 0.03 * torch.randn_like(f0), 0.0, 1.0)

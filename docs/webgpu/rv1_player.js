@@ -612,7 +612,9 @@ export class Rv1WebGpuDecoder {
 
     const isDetailInter = Boolean(parsed.flags & FLAG_DETAIL_INTER);
     const isFlowWarpedDetail = Boolean(parsed.flags & FLAG_DETAIL_FLOW_WARP);
-    const hasWarpRefine = Boolean(w["motion.warp_refine.0.weight"]) && (cw["motion.ms_stage2.3.weight"].shape[0] >> 2) >= 26;
+    const isV17Ms2 = Boolean(w["motion.ms_stage2.5.weight"]);
+    const ms2LastKey = isV17Ms2 ? "motion.ms_stage2.5.weight" : "motion.ms_stage2.3.weight";
+    const hasWarpRefine = Boolean(w["motion.warp_refine.0.weight"]) && (cw[ms2LastKey].shape[0] >> 2) >= 26;
     const hasTcm = Boolean(isPFrame && refFHatBuf && w["motion.tcm_ent_proj.0.weight"] && w["motion.tcm_base_head.0.weight"]);
 
     // Uniform builder helper (resets per submission)
@@ -788,11 +790,19 @@ export class Rv1WebGpuDecoder {
       addPs2x(sub1, ws.bufMotUp1, ws.bufMotH16, vW, vH, 64, 0, null, 1); // GELU
       addResBlock(sub1, ws.bufMotH16, ws.bufMotH16Tmp, "motion.ms_stage1.3", yW, yH, 64);
 
-      const ms2OutCh = cw["motion.ms_stage2.3.weight"].shape[0] >> 2;
-      addPw(sub1, ws.bufMotH16, "motion.ms_stage2.0.weight", "motion.ms_stage2.0.bias", ws.bufMotUp2, yW, yH, 64, 192, 0, 0);
-      addPs2x(sub1, ws.bufMotUp2, ws.bufMotH8, yW, yH, 48, 0, null, 1); // GELU
-      addConv3x3(sub1, ws.bufMotH8, "motion.ms_stage2.3.weight", "motion.ms_stage2.3.bias", ws.bufMotRawUp, w8, h8, 48, ms2OutCh * 4, 1, 0);
-      addPs2x(sub1, ws.bufMotRawUp, ws.bufMotRaw, w8, h8, ms2OutCh, 0, null, 0);
+      const ms2OutCh = cw[ms2LastKey].shape[0] >> 2;
+      if (isV17Ms2) {
+        addPw(sub1, ws.bufMotH16, "motion.ms_stage2.0.weight", "motion.ms_stage2.0.bias", ws.bufMotUp2, yW, yH, 64, 128, 0, 0);
+        addPs2x(sub1, ws.bufMotUp2, ws.bufMotH8, yW, yH, 32, 0, null, 1); // GELU
+        addDw3x3Gelu(sub1, ws.bufMotH8, "motion.ms_stage2.3.weight", ws.bufMotRawUp, w8, h8, 32);
+        addPw(sub1, ws.bufMotRawUp, "motion.ms_stage2.5.weight", "motion.ms_stage2.5.bias", ws.bufMotH8, w8, h8, 32, ms2OutCh * 4, 0, 0);
+        addPs2x(sub1, ws.bufMotH8, ws.bufMotRaw, w8, h8, ms2OutCh, 0, null, 0);
+      } else {
+        addPw(sub1, ws.bufMotH16, "motion.ms_stage2.0.weight", "motion.ms_stage2.0.bias", ws.bufMotUp2, yW, yH, 64, 192, 0, 0);
+        addPs2x(sub1, ws.bufMotUp2, ws.bufMotH8, yW, yH, 48, 0, null, 1); // GELU
+        addConv3x3(sub1, ws.bufMotH8, "motion.ms_stage2.3.weight", "motion.ms_stage2.3.bias", ws.bufMotRawUp, w8, h8, 48, ms2OutCh * 4, 1, 0);
+        addPs2x(sub1, ws.bufMotRawUp, ws.bufMotRaw, w8, h8, ms2OutCh, 0, null, 0);
+      }
 
       // Upsample H/4 flow -> H/2 flowHalf
       {
@@ -864,16 +874,30 @@ export class Rv1WebGpuDecoder {
       }
 
       if (hasWarpRefine) {
-        addPwCat2(sub1, ws.bufBWarp, 12, ws.bufMotRaw, 12, 14, "motion.warp_refine.0.weight", "motion.warp_refine.0.bias", ws.bufWrA, w4, h4, 24, 1);
-        addResBlock(sub1, ws.bufWrA, ws.bufWrTmp, "motion.warp_refine.2", w4, h4, 24);
-        addPw(sub1, ws.bufWrA, "motion.warp_refine.3.weight", "motion.warp_refine.3.bias", ws.bufBWarp, w4, h4, 24, 12, 1, 0);
+        if (w["motion.warp_refine.2.weight"]) {
+          // v1.7 lean 12-ch 3-kernel warp_refine
+          addPwCat2(sub1, ws.bufBWarp, 12, ws.bufMotRaw, 12, 14, "motion.warp_refine.0.weight", "motion.warp_refine.0.bias", ws.bufWrA, w4, h4, 12, 1);
+          addDwGen(sub1, ws.bufWrA, "motion.warp_refine.2.weight", ws.bufWrTmp, w4, h4, 12, 3, 0);
+          addPw(sub1, ws.bufWrTmp, "motion.warp_refine.3.weight", "motion.warp_refine.3.bias", ws.bufBWarp, w4, h4, 12, 12, 1, 0);
+        } else {
+          addPwCat2(sub1, ws.bufBWarp, 12, ws.bufMotRaw, 12, 14, "motion.warp_refine.0.weight", "motion.warp_refine.0.bias", ws.bufWrA, w4, h4, 24, 1);
+          addResBlock(sub1, ws.bufWrA, ws.bufWrTmp, "motion.warp_refine.2", w4, h4, 24);
+          addPw(sub1, ws.bufWrA, "motion.warp_refine.3.weight", "motion.warp_refine.3.bias", ws.bufBWarp, w4, h4, 24, 12, 1, 0);
+        }
       }
 
       if (hasTcm) {
-        addPw(sub1, ws.bufFWarpH8, "motion.tcm_base_head.0.weight", "motion.tcm_base_head.0.bias", ws.bufTcmBaseA, w8, h8, 24, 24, 0, 1);
-        addResBlock(sub1, ws.bufTcmBaseA, ws.bufTcmBaseTmp, "motion.tcm_base_head.2", w8, h8, 24);
-        addPw(sub1, ws.bufTcmBaseA, "motion.tcm_base_head.3.weight", "motion.tcm_base_head.3.bias", ws.bufTcmBaseUp, w8, h8, 24, 48, 0, 0);
-        addPs2x(sub1, ws.bufTcmBaseUp, ws.bufBWarp, w8, h8, 12, 4, null, 0);
+        if (w["motion.tcm_base_head.2.weight"]) {
+          // v1.7 lean 3-kernel tcm_base_head
+          addDw3x3Gelu(sub1, ws.bufFWarpH8, "motion.tcm_base_head.0.weight", ws.bufTcmBaseA, w8, h8, 24);
+          addPw(sub1, ws.bufTcmBaseA, "motion.tcm_base_head.2.weight", "motion.tcm_base_head.2.bias", ws.bufTcmBaseUp, w8, h8, 24, 48, 0, 0);
+          addPs2x(sub1, ws.bufTcmBaseUp, ws.bufBWarp, w8, h8, 12, 4, null, 0);
+        } else {
+          addPw(sub1, ws.bufFWarpH8, "motion.tcm_base_head.0.weight", "motion.tcm_base_head.0.bias", ws.bufTcmBaseA, w8, h8, 24, 24, 0, 1);
+          addResBlock(sub1, ws.bufTcmBaseA, ws.bufTcmBaseTmp, "motion.tcm_base_head.2", w8, h8, 24);
+          addPw(sub1, ws.bufTcmBaseA, "motion.tcm_base_head.3.weight", "motion.tcm_base_head.3.bias", ws.bufTcmBaseUp, w8, h8, 24, 48, 0, 0);
+          addPs2x(sub1, ws.bufTcmBaseUp, ws.bufBWarp, w8, h8, 12, 4, null, 0);
+        }
       }
 
       {
@@ -1136,7 +1160,7 @@ export class Rv1WebGpuDecoder {
     }
 
     const hasDetailStream = Boolean(qDetailWire);
-    const hasDetailPriorGpu = Boolean(w["detail_predictor.in_proj.weight"]);
+    const hasDetailPriorGpu = Boolean(w["detail_predictor.dw.weight"] || w["detail_predictor.in_proj.weight"]);
     const runDetailPrior = hasDetailPriorGpu && (!hasDetailStream || !isDetailInter);
 
     // Determine exact detail composition mode matching Python/C++:
@@ -1184,8 +1208,10 @@ export class Rv1WebGpuDecoder {
 
     addResBlock(sub4A, ws.bufH8A, ws.bufH8Tmp, "decoder.res2a", w8, h8, 64);
     addResBlock(sub4A, ws.bufH8A, ws.bufH8Tmp, "decoder.res2b", w8, h8, 64);
-    addResBlock(sub4A, ws.bufH8A, ws.bufH8Tmp, "decoder.res2c", w8, h8, 64);
-    // Note: right after res2c, ws.bufH8A[0 .. 24*hw8] IS `f_hat` for v1.6 DCVC-TCM!
+    if (w["decoder.res2c.dw.weight"]) {
+      addResBlock(sub4A, ws.bufH8A, ws.bufH8Tmp, "decoder.res2c", w8, h8, 64);
+    }
+    // Note: right after final H/8 resBlock, ws.bufH8A[0 .. 24*hw8] IS `f_hat` for DCVC-TCM!
     addPw(sub4A, ws.bufH8A, "decoder.up2.weight", "decoder.up2.bias", ws.bufUp2, w8, h8, 64, 48, 0, 0);
     if (isPFrame) {
       addPs2x(sub4A, ws.bufUp2, ws.bufBHat, w8, h8, 12, 2, ws.bufBPred, 0);
@@ -1194,10 +1220,17 @@ export class Rv1WebGpuDecoder {
     }
 
     if (runDetailPrior) {
-      addPw(sub4A, ws.bufBHat, "detail_predictor.in_proj.weight", "detail_predictor.in_proj.bias", ws.bufDetF, w4, h4, 12, 24, 0, 1);
-      addResBlock(sub4A, ws.bufDetF, ws.bufDetTmp, "detail_predictor.res", w4, h4, 24);
-      addPw(sub4A, ws.bufDetF, "detail_predictor.out_proj.weight", "detail_predictor.out_proj.bias", ws.bufDetUp, w4, h4, 24, 12, 0, 0);
-      addPs2x(sub4A, ws.bufDetUp, ws.bufDBasePred3, w4, h4, 3, 0, null, 0);
+      if (w["detail_predictor.dw.weight"]) {
+        // v1.7 lean 3-kernel CrossBandDetailPredictor (276 params)
+        addDw3x3Gelu(sub4A, ws.bufBHat, "detail_predictor.dw.weight", ws.bufDetF, w4, h4, 12);
+        addPw(sub4A, ws.bufDetF, "detail_predictor.out_proj.weight", "detail_predictor.out_proj.bias", ws.bufDetUp, w4, h4, 12, 12, 0, 0);
+        addPs2x(sub4A, ws.bufDetUp, ws.bufDBasePred3, w4, h4, 3, 0, null, 0);
+      } else {
+        addPw(sub4A, ws.bufBHat, "detail_predictor.in_proj.weight", "detail_predictor.in_proj.bias", ws.bufDetF, w4, h4, 12, 24, 0, 1);
+        addResBlock(sub4A, ws.bufDetF, ws.bufDetTmp, "detail_predictor.res", w4, h4, 24);
+        addPw(sub4A, ws.bufDetF, "detail_predictor.out_proj.weight", "detail_predictor.out_proj.bias", ws.bufDetUp, w4, h4, 24, 12, 0, 0);
+        addPs2x(sub4A, ws.bufDetUp, ws.bufDBasePred3, w4, h4, 3, 0, null, 0);
+      }
     }
 
     // Compose Luma Detail [LH1_Y, HL1_Y, HH1_Y] & GPU-resident q_dpb

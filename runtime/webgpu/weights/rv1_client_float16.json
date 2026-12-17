@@ -1,8 +1,8 @@
 {
   "format": "rv1_webgpu_client_v16",
   "dtype": "float16",
-  "totalParameters": 916648,
-  "totalBytes": 1833296,
+  "totalParameters": 862924,
+  "totalBytes": 1725848,
   "tensors": [
     {
       "name": "z_mean",
@@ -121,101 +121,59 @@
     {
       "name": "motion.ms_stage2.0.weight",
       "shape": [
-        192,
+        128,
         64,
         1,
         1
       ],
       "dtype": "float16",
       "byteOffset": 158784,
-      "byteLength": 24576
+      "byteLength": 16384
     },
     {
       "name": "motion.ms_stage2.0.bias",
       "shape": [
-        192
+        128
       ],
       "dtype": "float16",
-      "byteOffset": 183360,
-      "byteLength": 384
+      "byteOffset": 175168,
+      "byteLength": 256
     },
     {
       "name": "motion.ms_stage2.3.weight",
       "shape": [
-        104,
-        48,
+        32,
+        1,
         3,
         3
       ],
       "dtype": "float16",
-      "byteOffset": 183744,
-      "byteLength": 89856
+      "byteOffset": 175424,
+      "byteLength": 576
     },
     {
-      "name": "motion.ms_stage2.3.bias",
+      "name": "motion.ms_stage2.5.weight",
+      "shape": [
+        104,
+        32,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 176000,
+      "byteLength": 6656
+    },
+    {
+      "name": "motion.ms_stage2.5.bias",
       "shape": [
         104
       ],
       "dtype": "float16",
-      "byteOffset": 273600,
+      "byteOffset": 182656,
       "byteLength": 208
     },
     {
       "name": "motion.warp_refine.0.weight",
-      "shape": [
-        24,
-        24,
-        1,
-        1
-      ],
-      "dtype": "float16",
-      "byteOffset": 273808,
-      "byteLength": 1152
-    },
-    {
-      "name": "motion.warp_refine.0.bias",
-      "shape": [
-        24
-      ],
-      "dtype": "float16",
-      "byteOffset": 274960,
-      "byteLength": 48
-    },
-    {
-      "name": "motion.warp_refine.2.dw.weight",
-      "shape": [
-        24,
-        1,
-        3,
-        3
-      ],
-      "dtype": "float16",
-      "byteOffset": 275008,
-      "byteLength": 432
-    },
-    {
-      "name": "motion.warp_refine.2.pw.weight",
-      "shape": [
-        24,
-        24,
-        1,
-        1
-      ],
-      "dtype": "float16",
-      "byteOffset": 275440,
-      "byteLength": 1152
-    },
-    {
-      "name": "motion.warp_refine.2.pw.bias",
-      "shape": [
-        24
-      ],
-      "dtype": "float16",
-      "byteOffset": 276592,
-      "byteLength": 48
-    },
-    {
-      "name": "motion.warp_refine.3.weight",
       "shape": [
         12,
         24,
@@ -223,8 +181,41 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 276640,
+      "byteOffset": 182864,
       "byteLength": 576
+    },
+    {
+      "name": "motion.warp_refine.0.bias",
+      "shape": [
+        12
+      ],
+      "dtype": "float16",
+      "byteOffset": 183440,
+      "byteLength": 24
+    },
+    {
+      "name": "motion.warp_refine.2.weight",
+      "shape": [
+        12,
+        1,
+        3,
+        3
+      ],
+      "dtype": "float16",
+      "byteOffset": 183464,
+      "byteLength": 216
+    },
+    {
+      "name": "motion.warp_refine.3.weight",
+      "shape": [
+        12,
+        12,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 183680,
+      "byteLength": 288
     },
     {
       "name": "motion.warp_refine.3.bias",
@@ -232,7 +223,7 @@
         12
       ],
       "dtype": "float16",
-      "byteOffset": 277216,
+      "byteOffset": 183968,
       "byteLength": 24
     },
     {
@@ -244,7 +235,7 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 277240,
+      "byteOffset": 183992,
       "byteLength": 13824
     },
     {
@@ -253,7 +244,7 @@
         32
       ],
       "dtype": "float16",
-      "byteOffset": 291064,
+      "byteOffset": 197816,
       "byteLength": 64
     },
     {
@@ -265,7 +256,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 291128,
+      "byteOffset": 197880,
       "byteLength": 3072
     },
     {
@@ -274,32 +265,11 @@
         48
       ],
       "dtype": "float16",
-      "byteOffset": 294200,
+      "byteOffset": 200952,
       "byteLength": 96
     },
     {
       "name": "motion.tcm_base_head.0.weight",
-      "shape": [
-        24,
-        24,
-        1,
-        1
-      ],
-      "dtype": "float16",
-      "byteOffset": 294296,
-      "byteLength": 1152
-    },
-    {
-      "name": "motion.tcm_base_head.0.bias",
-      "shape": [
-        24
-      ],
-      "dtype": "float16",
-      "byteOffset": 295448,
-      "byteLength": 48
-    },
-    {
-      "name": "motion.tcm_base_head.2.dw.weight",
       "shape": [
         24,
         1,
@@ -307,32 +277,11 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 295496,
+      "byteOffset": 201048,
       "byteLength": 432
     },
     {
-      "name": "motion.tcm_base_head.2.pw.weight",
-      "shape": [
-        24,
-        24,
-        1,
-        1
-      ],
-      "dtype": "float16",
-      "byteOffset": 295928,
-      "byteLength": 1152
-    },
-    {
-      "name": "motion.tcm_base_head.2.pw.bias",
-      "shape": [
-        24
-      ],
-      "dtype": "float16",
-      "byteOffset": 297080,
-      "byteLength": 48
-    },
-    {
-      "name": "motion.tcm_base_head.3.weight",
+      "name": "motion.tcm_base_head.2.weight",
       "shape": [
         48,
         24,
@@ -340,16 +289,16 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 297128,
+      "byteOffset": 201480,
       "byteLength": 2304
     },
     {
-      "name": "motion.tcm_base_head.3.bias",
+      "name": "motion.tcm_base_head.2.bias",
       "shape": [
         48
       ],
       "dtype": "float16",
-      "byteOffset": 299432,
+      "byteOffset": 203784,
       "byteLength": 96
     },
     {
@@ -361,7 +310,7 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 299528,
+      "byteOffset": 203880,
       "byteLength": 294912
     },
     {
@@ -370,7 +319,7 @@
         256
       ],
       "dtype": "float16",
-      "byteOffset": 594440,
+      "byteOffset": 498792,
       "byteLength": 512
     },
     {
@@ -382,7 +331,7 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 594952,
+      "byteOffset": 499304,
       "byteLength": 663552
     },
     {
@@ -391,7 +340,7 @@
         576
       ],
       "dtype": "float16",
-      "byteOffset": 1258504,
+      "byteOffset": 1162856,
       "byteLength": 1152
     },
     {
@@ -403,7 +352,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1259656,
+      "byteOffset": 1164008,
       "byteLength": 49152
     },
     {
@@ -412,7 +361,7 @@
         128
       ],
       "dtype": "float16",
-      "byteOffset": 1308808,
+      "byteOffset": 1213160,
       "byteLength": 256
     },
     {
@@ -424,7 +373,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1309064,
+      "byteOffset": 1213416,
       "byteLength": 36864
     },
     {
@@ -433,7 +382,7 @@
         128
       ],
       "dtype": "float16",
-      "byteOffset": 1345928,
+      "byteOffset": 1250280,
       "byteLength": 256
     },
     {
@@ -445,7 +394,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1346184,
+      "byteOffset": 1250536,
       "byteLength": 24576
     },
     {
@@ -454,7 +403,7 @@
         96
       ],
       "dtype": "float16",
-      "byteOffset": 1370760,
+      "byteOffset": 1275112,
       "byteLength": 192
     },
     {
@@ -466,7 +415,7 @@
         5
       ],
       "dtype": "float16",
-      "byteOffset": 1370952,
+      "byteOffset": 1275304,
       "byteLength": 2400
     },
     {
@@ -478,7 +427,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1373352,
+      "byteOffset": 1277704,
       "byteLength": 9216
     },
     {
@@ -487,7 +436,7 @@
         96
       ],
       "dtype": "float16",
-      "byteOffset": 1382568,
+      "byteOffset": 1286920,
       "byteLength": 192
     },
     {
@@ -499,7 +448,7 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 1382760,
+      "byteOffset": 1287112,
       "byteLength": 864
     },
     {
@@ -511,7 +460,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1383624,
+      "byteOffset": 1287976,
       "byteLength": 9216
     },
     {
@@ -520,7 +469,7 @@
         96
       ],
       "dtype": "float16",
-      "byteOffset": 1392840,
+      "byteOffset": 1297192,
       "byteLength": 192
     },
     {
@@ -532,7 +481,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1393032,
+      "byteOffset": 1297384,
       "byteLength": 57344
     },
     {
@@ -541,7 +490,7 @@
         128
       ],
       "dtype": "float16",
-      "byteOffset": 1450376,
+      "byteOffset": 1354728,
       "byteLength": 256
     },
     {
@@ -553,7 +502,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1450632,
+      "byteOffset": 1354984,
       "byteLength": 24576
     },
     {
@@ -562,7 +511,7 @@
         96
       ],
       "dtype": "float16",
-      "byteOffset": 1475208,
+      "byteOffset": 1379560,
       "byteLength": 192
     },
     {
@@ -574,7 +523,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1475400,
+      "byteOffset": 1379752,
       "byteLength": 57344
     },
     {
@@ -583,7 +532,7 @@
         128
       ],
       "dtype": "float16",
-      "byteOffset": 1532744,
+      "byteOffset": 1437096,
       "byteLength": 256
     },
     {
@@ -595,7 +544,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1533000,
+      "byteOffset": 1437352,
       "byteLength": 24576
     },
     {
@@ -604,7 +553,7 @@
         96
       ],
       "dtype": "float16",
-      "byteOffset": 1557576,
+      "byteOffset": 1461928,
       "byteLength": 192
     },
     {
@@ -616,7 +565,7 @@
         5
       ],
       "dtype": "float16",
-      "byteOffset": 1557768,
+      "byteOffset": 1462120,
       "byteLength": 2400
     },
     {
@@ -628,7 +577,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1560168,
+      "byteOffset": 1464520,
       "byteLength": 9216
     },
     {
@@ -637,7 +586,7 @@
         96
       ],
       "dtype": "float16",
-      "byteOffset": 1569384,
+      "byteOffset": 1473736,
       "byteLength": 192
     },
     {
@@ -649,7 +598,7 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 1569576,
+      "byteOffset": 1473928,
       "byteLength": 864
     },
     {
@@ -661,7 +610,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1570440,
+      "byteOffset": 1474792,
       "byteLength": 9216
     },
     {
@@ -670,7 +619,7 @@
         96
       ],
       "dtype": "float16",
-      "byteOffset": 1579656,
+      "byteOffset": 1484008,
       "byteLength": 192
     },
     {
@@ -682,7 +631,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1579848,
+      "byteOffset": 1484200,
       "byteLength": 81920
     },
     {
@@ -691,7 +640,7 @@
         128
       ],
       "dtype": "float16",
-      "byteOffset": 1661768,
+      "byteOffset": 1566120,
       "byteLength": 256
     },
     {
@@ -703,7 +652,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1662024,
+      "byteOffset": 1566376,
       "byteLength": 24576
     },
     {
@@ -712,7 +661,7 @@
         96
       ],
       "dtype": "float16",
-      "byteOffset": 1686600,
+      "byteOffset": 1590952,
       "byteLength": 192
     },
     {
@@ -724,7 +673,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1686792,
+      "byteOffset": 1591144,
       "byteLength": 18432
     },
     {
@@ -733,7 +682,7 @@
         96
       ],
       "dtype": "float16",
-      "byteOffset": 1705224,
+      "byteOffset": 1609576,
       "byteLength": 192
     },
     {
@@ -745,7 +694,7 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 1705416,
+      "byteOffset": 1609768,
       "byteLength": 1728
     },
     {
@@ -757,7 +706,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1707144,
+      "byteOffset": 1611496,
       "byteLength": 18432
     },
     {
@@ -766,7 +715,7 @@
         96
       ],
       "dtype": "float16",
-      "byteOffset": 1725576,
+      "byteOffset": 1629928,
       "byteLength": 192
     },
     {
@@ -778,7 +727,7 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 1725768,
+      "byteOffset": 1630120,
       "byteLength": 1728
     },
     {
@@ -790,7 +739,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1727496,
+      "byteOffset": 1631848,
       "byteLength": 18432
     },
     {
@@ -799,7 +748,7 @@
         96
       ],
       "dtype": "float16",
-      "byteOffset": 1745928,
+      "byteOffset": 1650280,
       "byteLength": 192
     },
     {
@@ -811,7 +760,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1746120,
+      "byteOffset": 1650472,
       "byteLength": 49152
     },
     {
@@ -820,7 +769,7 @@
         256
       ],
       "dtype": "float16",
-      "byteOffset": 1795272,
+      "byteOffset": 1699624,
       "byteLength": 512
     },
     {
@@ -832,7 +781,7 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 1795784,
+      "byteOffset": 1700136,
       "byteLength": 1152
     },
     {
@@ -844,7 +793,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1796936,
+      "byteOffset": 1701288,
       "byteLength": 8192
     },
     {
@@ -853,7 +802,7 @@
         64
       ],
       "dtype": "float16",
-      "byteOffset": 1805128,
+      "byteOffset": 1709480,
       "byteLength": 128
     },
     {
@@ -865,7 +814,7 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 1805256,
+      "byteOffset": 1709608,
       "byteLength": 1152
     },
     {
@@ -877,7 +826,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1806408,
+      "byteOffset": 1710760,
       "byteLength": 8192
     },
     {
@@ -886,40 +835,7 @@
         64
       ],
       "dtype": "float16",
-      "byteOffset": 1814600,
-      "byteLength": 128
-    },
-    {
-      "name": "decoder.res2c.dw.weight",
-      "shape": [
-        64,
-        1,
-        3,
-        3
-      ],
-      "dtype": "float16",
-      "byteOffset": 1814728,
-      "byteLength": 1152
-    },
-    {
-      "name": "decoder.res2c.pw.weight",
-      "shape": [
-        64,
-        64,
-        1,
-        1
-      ],
-      "dtype": "float16",
-      "byteOffset": 1815880,
-      "byteLength": 8192
-    },
-    {
-      "name": "decoder.res2c.pw.bias",
-      "shape": [
-        64
-      ],
-      "dtype": "float16",
-      "byteOffset": 1824072,
+      "byteOffset": 1718952,
       "byteLength": 128
     },
     {
@@ -931,7 +847,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1824200,
+      "byteOffset": 1719080,
       "byteLength": 6144
     },
     {
@@ -940,74 +856,32 @@
         48
       ],
       "dtype": "float16",
-      "byteOffset": 1830344,
+      "byteOffset": 1725224,
       "byteLength": 96
     },
     {
-      "name": "detail_predictor.in_proj.weight",
+      "name": "detail_predictor.dw.weight",
       "shape": [
-        24,
         12,
-        1,
-        1
-      ],
-      "dtype": "float16",
-      "byteOffset": 1830440,
-      "byteLength": 576
-    },
-    {
-      "name": "detail_predictor.in_proj.bias",
-      "shape": [
-        24
-      ],
-      "dtype": "float16",
-      "byteOffset": 1831016,
-      "byteLength": 48
-    },
-    {
-      "name": "detail_predictor.res.dw.weight",
-      "shape": [
-        24,
         1,
         3,
         3
       ],
       "dtype": "float16",
-      "byteOffset": 1831064,
-      "byteLength": 432
-    },
-    {
-      "name": "detail_predictor.res.pw.weight",
-      "shape": [
-        24,
-        24,
-        1,
-        1
-      ],
-      "dtype": "float16",
-      "byteOffset": 1831496,
-      "byteLength": 1152
-    },
-    {
-      "name": "detail_predictor.res.pw.bias",
-      "shape": [
-        24
-      ],
-      "dtype": "float16",
-      "byteOffset": 1832648,
-      "byteLength": 48
+      "byteOffset": 1725320,
+      "byteLength": 216
     },
     {
       "name": "detail_predictor.out_proj.weight",
       "shape": [
         12,
-        24,
+        12,
         1,
         1
       ],
       "dtype": "float16",
-      "byteOffset": 1832696,
-      "byteLength": 576
+      "byteOffset": 1725536,
+      "byteLength": 288
     },
     {
       "name": "detail_predictor.out_proj.bias",
@@ -1015,7 +889,7 @@
         12
       ],
       "dtype": "float16",
-      "byteOffset": 1833272,
+      "byteOffset": 1725824,
       "byteLength": 24
     }
   ]

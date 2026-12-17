@@ -1994,24 +1994,43 @@ function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeigh
   );
   const tempEntCtx = new Float32Array(h16.subarray(0, 48 * yHw));
 
-  // ms_stage2: Conv1x1(64->192) -> PixelShuffle(2) [48, h8, w8] -> GELU -> Conv3x3(48->104 or 56) -> PixelShuffle(2)
-  let h8Feat = conv1x1(
-    h16, 64, 192, yH, yW,
-    clientWeights["motion.ms_stage2.0.weight"].data,
-    clientWeights["motion.ms_stage2.0.bias"].data,
-    0
-  );
-  h8Feat = pixelShuffle2x(h8Feat, 48, yH, yW);
-  for (let i = 0; i < h8Feat.length; i++) h8Feat[i] = geluScalar(h8Feat[i]);
+  // ms_stage2: v1.7 depthwise-separable (32 ch) or legacy v1.6 dense 3x3 (48 ch)
+  const isV17Ms2 = Boolean(clientWeights["motion.ms_stage2.5.weight"]);
+  let raw;
+  let ms2OutCh;
+  if (isV17Ms2) {
+    let h8Feat = conv1x1(
+      h16, 64, 128, yH, yW,
+      clientWeights["motion.ms_stage2.0.weight"].data,
+      clientWeights["motion.ms_stage2.0.bias"].data,
+      0
+    );
+    h8Feat = pixelShuffle2x(h8Feat, 32, yH, yW);
+    for (let i = 0; i < h8Feat.length; i++) h8Feat[i] = geluScalar(h8Feat[i]);
+    h8Feat = depthwiseConv(h8Feat, 32, h8, w8, 3, clientWeights["motion.ms_stage2.3.weight"].data, true);
+    const ms2OutW = clientWeights["motion.ms_stage2.5.weight"];
+    ms2OutCh = ms2OutW.shape[0] >> 2;
+    raw = conv1x1(h8Feat, 32, ms2OutW.shape[0], h8, w8, ms2OutW.data, clientWeights["motion.ms_stage2.5.bias"].data, 0);
+    raw = pixelShuffle2x(raw, ms2OutCh, h8, w8);
+  } else {
+    let h8Feat = conv1x1(
+      h16, 64, 192, yH, yW,
+      clientWeights["motion.ms_stage2.0.weight"].data,
+      clientWeights["motion.ms_stage2.0.bias"].data,
+      0
+    );
+    h8Feat = pixelShuffle2x(h8Feat, 48, yH, yW);
+    for (let i = 0; i < h8Feat.length; i++) h8Feat[i] = geluScalar(h8Feat[i]);
 
-  const ms2OutW = clientWeights["motion.ms_stage2.3.weight"];
-  const ms2OutCh = ms2OutW.shape[0] >> 2; // 26 in v1.5 (2 flow + 12 alpha + 12 m_ctx), 14 in v1.4
-  let raw = conv3x3Dense(
-    h8Feat, 48, ms2OutW.shape[0], h8, w8,
-    ms2OutW.data,
-    clientWeights["motion.ms_stage2.3.bias"].data
-  );
-  raw = pixelShuffle2x(raw, ms2OutCh, h8, w8);
+    const ms2OutW = clientWeights["motion.ms_stage2.3.weight"];
+    ms2OutCh = ms2OutW.shape[0] >> 2;
+    raw = conv3x3Dense(
+      h8Feat, 48, ms2OutW.shape[0], h8, w8,
+      ms2OutW.data,
+      clientWeights["motion.ms_stage2.3.bias"].data
+    );
+    raw = pixelShuffle2x(raw, ms2OutCh, h8, w8);
+  }
 
   const flowH4 = raw.subarray(0, 2 * hw4);
   const flowHalf = bilinearUpsampleAlignCorners(flowH4, 2, h4, w4, h2, w2, 2.0);
@@ -2052,46 +2071,74 @@ function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeigh
   if (hasWarpRefine) {
     const mCtx = raw.subarray(14 * hw4, 26 * hw4);
     const inRef = concatFloat32(bWarp, mCtx);
-    let wr = conv1x1(
-      inRef, 24, 24, h4, w4,
-      clientWeights["motion.warp_refine.0.weight"].data,
-      clientWeights["motion.warp_refine.0.bias"].data,
-      1
-    );
-    wr = resBlockCpu(
-      wr, 24, h4, w4,
-      clientWeights["motion.warp_refine.2.dw.weight"].data,
-      clientWeights["motion.warp_refine.2.pw.weight"].data,
-      clientWeights["motion.warp_refine.2.pw.bias"].data
-    );
-    const bDelta = conv1x1(
-      wr, 24, 12, h4, w4,
-      clientWeights["motion.warp_refine.3.weight"].data,
-      clientWeights["motion.warp_refine.3.bias"].data,
-      0
-    );
+    let bDelta;
+    if (clientWeights["motion.warp_refine.2.weight"]) {
+      let wr = conv1x1(
+        inRef, 24, 12, h4, w4,
+        clientWeights["motion.warp_refine.0.weight"].data,
+        clientWeights["motion.warp_refine.0.bias"].data,
+        1
+      );
+      wr = depthwiseConv(wr, 12, h4, w4, 3, clientWeights["motion.warp_refine.2.weight"].data, false);
+      bDelta = conv1x1(
+        wr, 12, 12, h4, w4,
+        clientWeights["motion.warp_refine.3.weight"].data,
+        clientWeights["motion.warp_refine.3.bias"].data,
+        0
+      );
+    } else {
+      let wr = conv1x1(
+        inRef, 24, 24, h4, w4,
+        clientWeights["motion.warp_refine.0.weight"].data,
+        clientWeights["motion.warp_refine.0.bias"].data,
+        1
+      );
+      wr = resBlockCpu(
+        wr, 24, h4, w4,
+        clientWeights["motion.warp_refine.2.dw.weight"].data,
+        clientWeights["motion.warp_refine.2.pw.weight"].data,
+        clientWeights["motion.warp_refine.2.pw.bias"].data
+      );
+      bDelta = conv1x1(
+        wr, 24, 12, h4, w4,
+        clientWeights["motion.warp_refine.3.weight"].data,
+        clientWeights["motion.warp_refine.3.bias"].data,
+        0
+      );
+    }
     for (let i = 0; i < bWarp.length; i++) bWarp[i] += bDelta[i];
   }
 
   if (hasTcm && fWarpH8) {
-    let tb = conv1x1(
-      fWarpH8, 24, 24, h8, w8,
-      clientWeights["motion.tcm_base_head.0.weight"].data,
-      clientWeights["motion.tcm_base_head.0.bias"].data,
-      1
-    );
-    tb = resBlockCpu(
-      tb, 24, h8, w8,
-      clientWeights["motion.tcm_base_head.2.dw.weight"].data,
-      clientWeights["motion.tcm_base_head.2.pw.weight"].data,
-      clientWeights["motion.tcm_base_head.2.pw.bias"].data
-    );
-    const tbUp = conv1x1(
-      tb, 24, 48, h8, w8,
-      clientWeights["motion.tcm_base_head.3.weight"].data,
-      clientWeights["motion.tcm_base_head.3.bias"].data,
-      0
-    );
+    let tbUp;
+    if (clientWeights["motion.tcm_base_head.2.weight"]) {
+      const tb = depthwiseConv(fWarpH8, 24, h8, w8, 3, clientWeights["motion.tcm_base_head.0.weight"].data, true);
+      tbUp = conv1x1(
+        tb, 24, 48, h8, w8,
+        clientWeights["motion.tcm_base_head.2.weight"].data,
+        clientWeights["motion.tcm_base_head.2.bias"].data,
+        0
+      );
+    } else {
+      let tb = conv1x1(
+        fWarpH8, 24, 24, h8, w8,
+        clientWeights["motion.tcm_base_head.0.weight"].data,
+        clientWeights["motion.tcm_base_head.0.bias"].data,
+        1
+      );
+      tb = resBlockCpu(
+        tb, 24, h8, w8,
+        clientWeights["motion.tcm_base_head.2.dw.weight"].data,
+        clientWeights["motion.tcm_base_head.2.pw.weight"].data,
+        clientWeights["motion.tcm_base_head.2.pw.bias"].data
+      );
+      tbUp = conv1x1(
+        tb, 24, 48, h8, w8,
+        clientWeights["motion.tcm_base_head.3.weight"].data,
+        clientWeights["motion.tcm_base_head.3.bias"].data,
+        0
+      );
+    }
     const tbDelta = pixelShuffle2x(tbUp, 12, h8, w8);
     for (let i = 0; i < bWarp.length; i++) bWarp[i] += tbDelta[i];
   }
@@ -2107,9 +2154,19 @@ function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeigh
 }
 
 export function runCrossBandDetailPredictorCpu(bHat, padH, padW, clientWeights) {
-  if (!clientWeights["detail_predictor.in_proj.weight"]) return null;
   const h4 = padH >> 2;
   const w4 = padW >> 2;
+  if (clientWeights["detail_predictor.dw.weight"]) {
+    const df = depthwiseConv(bHat, 12, h4, w4, 3, clientWeights["detail_predictor.dw.weight"].data, true);
+    const dUp = conv1x1(
+      df, 12, 12, h4, w4,
+      clientWeights["detail_predictor.out_proj.weight"].data,
+      clientWeights["detail_predictor.out_proj.bias"].data,
+      0
+    );
+    return pixelShuffle2x(dUp, 3, h4, w4);
+  }
+  if (!clientWeights["detail_predictor.in_proj.weight"]) return null;
   let df = conv1x1(
     bHat, 12, 24, h4, w4,
     clientWeights["detail_predictor.in_proj.weight"].data,
@@ -2415,7 +2472,7 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
 
   const isDetailInter = Boolean(parsed.flags & FLAG_DETAIL_INTER);
   const isFlowWarpedDetail = Boolean(parsed.flags & FLAG_DETAIL_FLOW_WARP);
-  const hasDetailPriorWeights = Boolean(clientWeights["detail_predictor.in_proj.weight"]);
+  const hasDetailPriorWeights = Boolean(clientWeights["detail_predictor.dw.weight"] || clientWeights["detail_predictor.in_proj.weight"]);
   const needsBaseDetailPrior = hasDetailPriorWeights && (!parsed.hasDetail || !isDetailInter);
 
   if (parsed.hasDetail) {
@@ -2601,7 +2658,9 @@ export function synthesizeAndReconstructCpu(
   const w8 = w16 * 2;
   h = resBlockCpu(h, 64, h8, w8, clientWeights["decoder.res2a.dw.weight"].data, clientWeights["decoder.res2a.pw.weight"].data, clientWeights["decoder.res2a.pw.bias"].data);
   h = resBlockCpu(h, 64, h8, w8, clientWeights["decoder.res2b.dw.weight"].data, clientWeights["decoder.res2b.pw.weight"].data, clientWeights["decoder.res2b.pw.bias"].data);
-  h = resBlockCpu(h, 64, h8, w8, clientWeights["decoder.res2c.dw.weight"].data, clientWeights["decoder.res2c.pw.weight"].data, clientWeights["decoder.res2c.pw.bias"].data);
+  if (clientWeights["decoder.res2c.dw.weight"]) {
+    h = resBlockCpu(h, 64, h8, w8, clientWeights["decoder.res2c.dw.weight"].data, clientWeights["decoder.res2c.pw.weight"].data, clientWeights["decoder.res2c.pw.bias"].data);
+  }
   const fHat = extra.returnRefs ? h.slice(0, 24 * h8 * w8) : null;
   const bHat = pixelShuffle2x(
     conv1x1(h, 64, 48, h8, w8, clientWeights["decoder.up2.weight"].data, clientWeights["decoder.up2.bias"].data, 0),
@@ -2632,7 +2691,7 @@ export function synthesizeAndReconstructCpu(
   const isDetailInter = Boolean(extra.isDetailInter);
   const isFlowWarpedDetail = Boolean(extra.isFlowWarpedDetail);
   const warpPred3 = extra.warpPred3 || null;
-  const needsBasePrior = Boolean(clientWeights["detail_predictor.in_proj.weight"]) && (!hasDetailStream || !isDetailInter);
+  const needsBasePrior = Boolean(clientWeights["detail_predictor.dw.weight"] || clientWeights["detail_predictor.in_proj.weight"]) && (!hasDetailStream || !isDetailInter);
   const dBasePred = needsBasePrior ? runCrossBandDetailPredictorCpu(bHat, padH, padW, clientWeights) : null;
 
   let pred3 = null;

@@ -1,0 +1,130 @@
+{
+  "version": "1.6-tcm-latentrdo-webgpu-wasm",
+  "exp2_empirical_vram_and_latency": {
+    "rv1_decoder_params": 71824,
+    "rv1_detail_predictor_params": 1428,
+    "rv1_total_synthesis_params": 73252,
+    "pixel_nn_decoder_params": 69484,
+    "device": "cuda",
+    "gpu_name": "Orin",
+    "is_true_native_4k_footage": true,
+    "jetson_agx_orin_hardware_executed": true,
+    "empirical_vram_fp16": [
+      {
+        "resolution": "1080p",
+        "width": 1920,
+        "height": 1080,
+        "rv1_empirical_mps_peak_mb": 16.88,
+        "pixel_nn_empirical_mps_peak_mb": 272.0,
+        "empirical_vram_ratio": 16.12,
+        "pixel_nn_oom": false
+      },
+      {
+        "resolution": "4K UHD",
+        "width": 3840,
+        "height": 2160,
+        "rv1_empirical_mps_peak_mb": 63.94,
+        "pixel_nn_empirical_mps_peak_mb": 1024.0,
+        "empirical_vram_ratio": 16.02,
+        "pixel_nn_oom": false
+      },
+      {
+        "resolution": "8K UHD",
+        "width": 7680,
+        "height": 4320,
+        "rv1_empirical_mps_peak_mb": 256.0,
+        "pixel_nn_empirical_mps_peak_mb": 4080.0,
+        "empirical_vram_ratio": 15.94,
+        "pixel_nn_oom": false
+      }
+    ],
+    "end_to_end_real_decode": [
+      {
+        "resolution": "1080p",
+        "source": "synthetic",
+        "is_true_native_source": true,
+        "width": 1920,
+        "height": 1080,
+        "iframe_nal_bytes": 87696,
+        "pframe_nal_bytes": 22897,
+        "iframe_provenance_verified": true,
+        "pframe_provenance_verified": true,
+        "iframe_decode_ms": {
+          "pqc_kem_kdf_ms": 0.37,
+          "rans_and_context_base_ms": 12.99,
+          "neural_synthesis_ms": 4.99,
+          "rans_detail_ms": 4.13,
+          "stc_and_mldsa65_ms": 4.91,
+          "inverse_dwt_and_color_ms": 4.63,
+          "total_end_to_end_ms": 24.14
+        },
+        "pframe_decode_ms": {
+          "pqc_kem_kdf_ms": 0.06,
+          "rans_and_context_base_ms": 19.17,
+          "neural_synthesis_ms": 5.03,
+          "rans_detail_ms": 0.6,
+          "stc_and_mldsa65_ms": 1.11,
+          "inverse_dwt_and_color_ms": 3.08,
+          "total_end_to_end_ms": 29.41
+        },
+        "pframe_e2e_fps": 34.0,
+        "pframe_gpu_synth_plus_idwt_ms": 8.11,
+        "passes_33_3ms_realtime_budget": true
+      },
+      {
+        "resolution": "4K UHD",
+        "source": "TRUE Native 3840x2160 (Netflix_Aerial_4096x2160_60fps_8bit_420_native4k.mkv, 0x upscaling)",
+        "is_true_native_source": true,
+        "width": 3840,
+        "height": 2160,
+        "iframe_nal_bytes": 611627,
+        "pframe_nal_bytes": 177622,
+        "iframe_provenance_verified": true,
+        "pframe_provenance_verified": true,
+        "iframe_decode_ms": {
+          "pqc_kem_kdf_ms": 0.4,
+          "rans_and_context_base_ms": 28.45,
+          "neural_synthesis_ms": 16.29,
+          "rans_detail_ms": 14.57,
+          "stc_and_mldsa65_ms": 9.55,
+          "inverse_dwt_and_color_ms": 15.28,
+          "total_end_to_end_ms": 62.92
+        },
+        "pframe_decode_ms": {
+          "pqc_kem_kdf_ms": 0.07,
+          "rans_and_context_base_ms": 38.07,
+          "neural_synthesis_ms": 16.3,
+          "rans_detail_ms": 1.56,
+          "stc_and_mldsa65_ms": 5.23,
+          "inverse_dwt_and_color_ms": 9.84,
+          "total_end_to_end_ms": 65.73
+        },
+        "pframe_e2e_fps": 15.21,
+        "pframe_gpu_synth_plus_idwt_ms": 26.14,
+        "passes_33_3ms_realtime_budget": false
+      }
+    ],
+    "native_4k_multiframe_eval": [
+      {
+        "clip": "Netflix_Aerial_4096x2160_60fps_8bit_420_native4k",
+        "resolution": "3840x2160",
+        "frames": 8,
+        "q_base": 2.0,
+        "bpp": 0.31606,
+        "psnr_db": 33.34,
+        "avg_pframe_decode_ms": 69.04,
+        "stc_verified": "8/8"
+      }
+    ],
+    "webgpu_wasm_browser_verified": {
+      "backend": "WebGPU Compute (23 WGSL Kernels) + Freestanding WASM SIMD (rv1_wasm_simd.wasm)",
+      "browser_adapter": "Headless Chromium WebGPU on Apple Metal-3",
+      "demo_clip_geometry": "512x512 x 5-frame dyadic GOP + 6-frame multi-GOP parity",
+      "steady_avg_frame_ms": 20.04,
+      "steady_fps": 49.9,
+      "speedup_vs_v15_js_fallback_x": 43.3,
+      "max_ring_buffer_dpb_slots_used": 2,
+      "in_browser_pqc_fips203_204_verified": true
+    }
+  }
+}

@@ -76,7 +76,7 @@ def _psnr(a: np.ndarray, b: np.ndarray) -> float:
 
 def main():
     parser = argparse.ArgumentParser(description="Build standalone Multi-Frame WebGPU .rv1 browser demo in docs/")
-    parser.add_argument("--checkpoint", type=str, default=os.path.join(ROOT_DIR, "checkpoints", "rv1_v16_unified.pt"))
+    parser.add_argument("--checkpoint", type=str, default=os.path.join(ROOT_DIR, "checkpoints", "rv1_v17_unified.pt"))
     parser.add_argument("--test-video-dir", type=str, default=os.path.join(ROOT_DIR, "data", "test_video"))
     parser.add_argument("--docs-dir", type=str, default=os.path.join(ROOT_DIR, "docs"))
     parser.add_argument("--num-frames", type=int, default=5)
