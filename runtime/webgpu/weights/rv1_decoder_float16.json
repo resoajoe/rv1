@@ -1,8 +1,8 @@
 {
   "format": "rv1_webgpu_weights_v1",
   "dtype": "float16",
-  "totalParameters": 67088,
-  "totalBytes": 134176,
+  "totalParameters": 68688,
+  "totalBytes": 137376,
   "tensors": [
     {
       "name": "in_proj.weight",
@@ -113,6 +113,27 @@
       "byteLength": 512
     },
     {
+      "name": "tcm_synth_fuse.weight",
+      "shape": [
+        64,
+        24,
+        1,
+        1
+      ],
+      "dtype": "float16",
+      "byteOffset": 108992,
+      "byteLength": 3072
+    },
+    {
+      "name": "tcm_synth_fuse.bias",
+      "shape": [
+        64
+      ],
+      "dtype": "float16",
+      "byteOffset": 112064,
+      "byteLength": 128
+    },
+    {
       "name": "res2a.dw.weight",
       "shape": [
         64,
@@ -121,7 +142,7 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 108992,
+      "byteOffset": 112192,
       "byteLength": 1152
     },
     {
@@ -133,7 +154,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 110144,
+      "byteOffset": 113344,
       "byteLength": 8192
     },
     {
@@ -142,7 +163,7 @@
         64
       ],
       "dtype": "float16",
-      "byteOffset": 118336,
+      "byteOffset": 121536,
       "byteLength": 128
     },
     {
@@ -154,7 +175,7 @@
         3
       ],
       "dtype": "float16",
-      "byteOffset": 118464,
+      "byteOffset": 121664,
       "byteLength": 1152
     },
     {
@@ -166,7 +187,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 119616,
+      "byteOffset": 122816,
       "byteLength": 8192
     },
     {
@@ -175,7 +196,7 @@
         64
       ],
       "dtype": "float16",
-      "byteOffset": 127808,
+      "byteOffset": 131008,
       "byteLength": 128
     },
     {
@@ -187,7 +208,7 @@
         1
       ],
       "dtype": "float16",
-      "byteOffset": 127936,
+      "byteOffset": 131136,
       "byteLength": 6144
     },
     {
@@ -196,7 +217,7 @@
         48
       ],
       "dtype": "float16",
-      "byteOffset": 134080,
+      "byteOffset": 137280,
       "byteLength": 96
     }
   ]

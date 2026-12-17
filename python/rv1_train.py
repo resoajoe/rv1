@@ -19,7 +19,7 @@ import math
 import os
 import sys
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -27,7 +27,7 @@ from torch.utils.data import DataLoader
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from export_webgpu import export_decoder_to_webgpu, export_full_client_to_webgpu
-from rv1_core import ResoaV1Codec
+from rv1_core import ResoaV1Codec, get_gop_frame_qp, get_gop_reference
 from rv1_dataset import ExternalVideoDataset, NaturalSpectrumVideoDataset
 
 DEFAULT_RD_SCHEDULE = [
@@ -54,6 +54,41 @@ def _gradient_edge_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tenso
     dy_p = pred[:, :, 1:, :] - pred[:, :, :-1, :]
     dy_t = target[:, :, 1:, :] - target[:, :, :-1, :]
     return 0.5 * (F.l1_loss(dx_p, dx_t) + F.l1_loss(dy_p, dy_t))
+
+
+def _ssim_scale(x: torch.Tensor, y: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fast differentiable SSIM + contrast-structure term at one spatial scale."""
+    c1 = 0.01 ** 2
+    c2 = 0.03 ** 2
+    mu_x = F.avg_pool2d(x, 7, stride=1, padding=3)
+    mu_y = F.avg_pool2d(y, 7, stride=1, padding=3)
+    mu_x2 = mu_x * mu_x
+    mu_y2 = mu_y * mu_y
+    mu_xy = mu_x * mu_y
+    sig_x2 = torch.clamp(F.avg_pool2d(x * x, 7, stride=1, padding=3) - mu_x2, min=0.0)
+    sig_y2 = torch.clamp(F.avg_pool2d(y * y, 7, stride=1, padding=3) - mu_y2, min=0.0)
+    sig_xy = F.avg_pool2d(x * y, 7, stride=1, padding=3) - mu_xy
+    cs = (2.0 * sig_xy + c2) / (sig_x2 + sig_y2 + c2)
+    ssim = ((2.0 * mu_xy + c1) / (mu_x2 + mu_y2 + c1)) * cs
+    return ssim.mean(), torch.clamp(cs.mean(), min=1e-4)
+
+
+def _ms_ssim_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Fast 3-scale differentiable MS-SSIM loss (1 - MS-SSIM) for 256x256+ video patches."""
+    x = torch.clamp(pred, 0.0, 1.0)
+    y = torch.clamp(target, 0.0, 1.0)
+    weights = (0.25, 0.45, 0.30)
+    mcs = []
+    for i, w in enumerate(weights):
+        ssim, cs = _ssim_scale(x, y)
+        if i < len(weights) - 1:
+            mcs.append(cs ** w)
+            x = F.avg_pool2d(x, 2, stride=2)
+            y = F.avg_pool2d(y, 2, stride=2)
+        else:
+            mcs.append(torch.clamp(ssim, min=1e-4) ** w)
+    ms_ssim = mcs[0] * mcs[1] * mcs[2]
+    return 1.0 - ms_ssim
 
 
 def _warm_start_from_checkpoint(model: ResoaV1Codec, ckpt_path: str) -> int:
@@ -84,7 +119,13 @@ def _warm_start_from_checkpoint(model: ResoaV1Codec, ckpt_path: str) -> int:
 
 
 def _compute_clip_rd_loss(
-    model: ResoaV1Codec, clips: torch.Tensor, lmbda: float, q_level: float, device: torch.device
+    model: ResoaV1Codec,
+    clips: torch.Tensor,
+    lmbda: float,
+    q_level: float,
+    device: torch.device,
+    use_hierarchical_gop: bool = True,
+    msssim_weight: float = 0.0,
 ):
     _, T, _, _, _ = clips.shape
     total_loss = torch.zeros((), device=device)
@@ -94,18 +135,23 @@ def _compute_clip_rd_loss(
     total_mse_full = 0.0
     total_mse_sfu = 0.0
     total_mse_ll1 = 0.0
-    ll1_ref_hat = None
-    f_ref_hat = None
+    ll1_refs: Dict[int, torch.Tensor] = {}
+    f_refs: Dict[int, Optional[torch.Tensor]] = {}
 
     for t in range(T):
         x_t = clips[:, t]
-        # Hierarchical GOP training: anchor t=0 uses slightly higher q, non-reference odd frames use lower q
-        if t == 0:
-            q_t = min(3.0, q_level + 0.18)
-        elif t % 2 == 1 and t == T - 1:
-            q_t = max(0.0, q_level - 0.30)
+        if use_hierarchical_gop:
+            ref_idx = get_gop_reference(t, gop_size=32)
+            q_t, _ = get_gop_frame_qp(q_level, 0.1, t, gop_size=32)
+            # Exponential R-D slope match across q in [0, 3] (0.135 / 0.002 = 67.5 ≈ 4.07^3)
+            lmbda_t = lmbda * (4.07 ** (q_t - q_level))
         else:
+            ref_idx = None if t == 0 else (t - 1)
             q_t = q_level
+            lmbda_t = lmbda
+
+        ll1_ref_hat = None if ref_idx is None else ll1_refs[ref_idx]
+        f_ref_hat = None if ref_idx is None else f_refs[ref_idx]
 
         out = model.forward_frame(x_t, ll1_ref_hat=ll1_ref_hat, f_ref_hat=f_ref_hat, detail_step=None, q_level=q_t)
 
@@ -125,10 +171,15 @@ def _compute_clip_rd_loss(
             if t > 0
             else torch.zeros((), device=device)
         )
+        percept_term = (
+            lmbda_t * (255.0 ** 2) * 0.0028 * msssim_weight * _ms_ssim_loss(out["rgb_hat"], x_t)
+            if msssim_weight > 0.0
+            else torch.zeros((), device=device)
+        )
 
         step_loss = (
             out["bpp"]
-            + lmbda
+            + lmbda_t
             * (255.0 ** 2)
             * (
                 0.58 * mse_full_rgb
@@ -138,7 +189,8 @@ def _compute_clip_rd_loss(
                 + 0.05 * mse_sub
                 + warp_term
             )
-            + math.sqrt(lmbda) * 0.38 * edge_l1
+            + percept_term
+            + math.sqrt(lmbda_t) * 0.38 * edge_l1
             + 0.0022 * flow_tv
         )
         total_loss = total_loss + step_loss
@@ -151,9 +203,10 @@ def _compute_clip_rd_loss(
         total_mse_full += float(mse_full_rgb.item())
         total_mse_sfu += float(mse_sfu_rgb.item())
         total_mse_ll1 += float(mse_ll1_rgb.item())
-        keep_grad = (t + 1) % 3 != 0
-        ll1_ref_hat = out["ll1_hat"] if keep_grad else out["ll1_hat"].detach()
-        f_ref_hat = out["f_hat"] if keep_grad else out["f_hat"].detach()
+        # Keep BPTT memory bounded on long GOPs (clip_len=16..32) while preserving multi-hop gradients
+        keep_grad = (t == 0) or ((t % 4) != 0)
+        ll1_refs[t] = out["ll1_hat"] if keep_grad else out["ll1_hat"].detach()
+        f_refs[t] = out["f_hat"] if keep_grad else out["f_hat"].detach()
 
     return (
         total_loss / T,
@@ -213,6 +266,8 @@ def main():
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--epochs-warmup", type=int, default=10)
     parser.add_argument("--epochs-joint", type=int, default=44)
+    parser.add_argument("--epochs-perceptual", type=int, default=0, help="Optional MS-SSIM perceptual fine-tune epochs")
+    parser.add_argument("--msssim-weight", type=float, default=0.18, help="MS-SSIM blend weight during perceptual fine-tune")
     parser.add_argument("--epochs-gain-cal", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--patch-size", type=int, default=256)
@@ -322,11 +377,51 @@ def main():
             ]
             print(f"    [joint] ep {ep+1:02d}/{args.epochs_joint} | " + " | ".join(msg_parts), flush=True)
 
-    # Save Phase-2 snapshot before frozen-backbone calibration
+    # Save Phase-2 snapshot before perceptual / calibration
     torch.save(
         {"model": {k: v.detach().cpu() for k, v in model.state_dict().items()}, "unified_v17": True, "unified_v16": True},
         os.path.join(args.out_dir, "rv1_v17_unified.pt"),
     )
+
+    # Phase 2b: Optional Perceptual MS-SSIM + Long-GOP Fine-Tune
+    if args.epochs_perceptual > 0:
+        lr_p = args.lr * 0.12
+        print(
+            f"  [Phase 2b: Perceptual MS-SSIM + Hierarchical GOP Fine-Tune] {args.epochs_perceptual} epochs "
+            f"(msssim_w={args.msssim_weight}, lr={lr_p:.2e})...",
+            flush=True,
+        )
+        model.train()
+        opt_p = torch.optim.AdamW(model.parameters(), lr=lr_p, weight_decay=1e-5)
+        sched_p = torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt_p, T_max=max(args.epochs_perceptual * len(loader), 1), eta_min=lr_p * 0.15
+        )
+        for ep in range(args.epochs_perceptual):
+            pt_bpp = [0.0, 0.0, 0.0, 0.0]
+            pt_psnr = [0.0, 0.0, 0.0, 0.0]
+            pt_cnt = [0, 0, 0, 0]
+            for b_idx, clips in enumerate(loader):
+                clips = clips.to(device)
+                q_idx = (ep + b_idx) % 4
+                pt = DEFAULT_RD_SCHEDULE[q_idx]
+                opt_p.zero_grad(set_to_none=True)
+                loss, bpp, _, _, mf, _, _ = _compute_clip_rd_loss(
+                    model, clips, pt["lambda"], pt["q_level"], device,
+                    use_hierarchical_gop=True, msssim_weight=args.msssim_weight,
+                )
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                opt_p.step()
+                sched_p.step()
+                pt_bpp[q_idx] += bpp
+                pt_psnr[q_idx] += 10.0 * math.log10(1.0 / max(mf, 1e-10))
+                pt_cnt[q_idx] += 1
+            if (ep + 1) % max(1, args.epochs_perceptual // 4) == 0 or ep == args.epochs_perceptual - 1:
+                msg_parts = [
+                    f"q{i}:{pt_bpp[i]/max(pt_cnt[i],1):.3f}bpp/{pt_psnr[i]/max(pt_cnt[i],1):.2f}dB"
+                    for i in range(4)
+                ]
+                print(f"    [percept] ep {ep+1:02d}/{args.epochs_perceptual} | " + " | ".join(msg_parts), flush=True)
 
     # Phase 3: Gain-Bank + Detail-Prior + TCM Fine Calibration
     if args.epochs_gain_cal > 0:
@@ -339,6 +434,9 @@ def main():
             *list(model.detail_predictor.parameters()),
             *list(model.motion.tcm_ent_proj.parameters()),
             *list(model.motion.tcm_base_head.parameters()),
+            *list(model.motion.tcm_offset_head.parameters()),
+            *list(model.decoder.tcm_synth_fuse.parameters()),
+            *list(model.context.prior_spatial.parameters()),
         ]
         cal_ids = {id(p) for p in cal_params}
         for p in model.parameters():

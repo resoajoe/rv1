@@ -162,6 +162,7 @@ export class Rv1WebGpuDecoder {
             flowUp2x: mkPipe("upsample_flow_2x_align_corners"),
             flowDown4x: mkPipe("downsample_flow_4x_tcm"),
             warpLatent: mkPipe("warp_latent_border"),
+            warpLatentMultiGroup: mkPipe("warp_latent_multigroup"),
             fwdDwt53: mkPipe("forward_dwt53_stride2"),
             fuseAlpha: mkPipe("fuse_alpha_bpred"),
             warpYFull: mkPipe("warp_y_plane_fullres"),
@@ -832,16 +833,33 @@ export class Rv1WebGpuDecoder {
         sub1.push({ pipe: p.flowDown4x, bg: bgDown, gx: Math.ceil(w8 / 16), gy: Math.ceil(h8 / 16), gz: 2 });
 
         const uWf = allocU(w8, h8, 24, 24);
-        const bgWf = dev.createBindGroup({
-          layout: p.warpLatent.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: uWf },
-            { binding: 1, resource: { buffer: refFHatBuf } },
-            { binding: 2, resource: { buffer: ws.bufFlowH8 } },
-            { binding: 4, resource: { buffer: ws.bufFWarpH8 } },
-          ],
-        });
-        sub1.push({ pipe: p.warpLatent, bg: bgWf, gx: Math.ceil(w8 / 16), gy: Math.ceil(h8 / 16), gz: 24 });
+        if (w["motion.tcm_offset_head.0.weight"]) {
+          addPw(sub1, ws.bufMotH16, "motion.tcm_offset_head.0.weight", "motion.tcm_offset_head.0.bias", ws.bufTcmBaseA, yW, yH, 64, 32, 0, 1);
+          addPw(sub1, ws.bufTcmBaseA, "motion.tcm_offset_head.2.weight", "motion.tcm_offset_head.2.bias", ws.bufTcmBaseUp, yW, yH, 32, 48, 0, 0);
+          addPs2x(sub1, ws.bufTcmBaseUp, ws.bufTcmBaseA, yW, yH, 12, 0, null, 0);
+          const bgWf = dev.createBindGroup({
+            layout: p.warpLatentMultiGroup.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: uWf },
+              { binding: 1, resource: { buffer: refFHatBuf } },
+              { binding: 2, resource: { buffer: ws.bufFlowH8 } },
+              { binding: 3, resource: { buffer: ws.bufTcmBaseA } },
+              { binding: 4, resource: { buffer: ws.bufFWarpH8 } },
+            ],
+          });
+          sub1.push({ pipe: p.warpLatentMultiGroup, bg: bgWf, gx: Math.ceil(w8 / 16), gy: Math.ceil(h8 / 16), gz: 24 });
+        } else {
+          const bgWf = dev.createBindGroup({
+            layout: p.warpLatent.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: uWf },
+              { binding: 1, resource: { buffer: refFHatBuf } },
+              { binding: 2, resource: { buffer: ws.bufFlowH8 } },
+              { binding: 4, resource: { buffer: ws.bufFWarpH8 } },
+            ],
+          });
+          sub1.push({ pipe: p.warpLatent, bg: bgWf, gx: Math.ceil(w8 / 16), gy: Math.ceil(h8 / 16), gz: 24 });
+        }
 
         addConv3x3(sub1, ws.bufFWarpH8, "motion.tcm_ent_proj.0.weight", "motion.tcm_ent_proj.0.bias", ws.bufTcmEntMid, w8, h8, 24, 32, 2, 1);
         addPw(sub1, ws.bufTcmEntMid, "motion.tcm_ent_proj.2.weight", "motion.tcm_ent_proj.2.bias", ws.bufMotH16, yW, yH, 32, 48, 1, 0);
@@ -960,6 +978,9 @@ export class Rv1WebGpuDecoder {
       "context.prior_fuse.0.weight", "context.prior_fuse.0.bias",
       ws.bufPsi, yW, yH, 128, 1
     );
+    if (w["context.prior_spatial.dw.weight"]) {
+      addResBlock(sub1, ws.bufPsi, ws.bufChH128A, "context.prior_spatial", yW, yH, 128);
+    }
     addPw(sub1, ws.bufPhi, "context.wf1_head.0.weight", "context.wf1_head.0.bias", ws.bufChH128A, yW, yH, 144, 128, 0, 1);
     addPw(sub1, ws.bufChH128A, "context.wf1_head.2.weight", "context.wf1_head.2.bias", ws.bufWf1Raw, yW, yH, 128, 96, 0, 0);
     addPackSidx(sub1, ws.bufWf1Raw, null, ws.bufSidx1, hc * yHw, 1);
@@ -1205,6 +1226,9 @@ export class Rv1WebGpuDecoder {
     addResBlock(sub4A, ws.bufH16A, ws.bufH16Tmp, "decoder.res1b", yW, yH, 96);
     addPw(sub4A, ws.bufH16A, "decoder.up1.weight", "decoder.up1.bias", ws.bufUp1, yW, yH, 96, 256, 0, 0);
     addPs2x(sub4A, ws.bufUp1, ws.bufH8A, yW, yH, 64, 0, null, 0);
+    if (hasTcm && w["decoder.tcm_synth_fuse.weight"]) {
+      addPw(sub4A, ws.bufFWarpH8, "decoder.tcm_synth_fuse.weight", "decoder.tcm_synth_fuse.bias", ws.bufH8A, w8, h8, 24, 64, 1, 0);
+    }
 
     addResBlock(sub4A, ws.bufH8A, ws.bufH8Tmp, "decoder.res2a", w8, h8, 64);
     addResBlock(sub4A, ws.bufH8A, ws.bufH8Tmp, "decoder.res2b", w8, h8, 64);

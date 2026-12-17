@@ -333,6 +333,7 @@ def encode_frame_to_nal(
     # 3. Phase-Coherent 2-Scale LL1 Wavelet Motion + Deblur Refiner + Temporal Entropy Context
     seg_motion = b""
     flow_half: Optional[torch.Tensor] = None
+    f_warp_h8_enc: Optional[torch.Tensor] = None
     if y_ref_hat is None:
         b_pred = codec.motion.neutral_base_prior(b_t.shape, device, dtype)
         alpha = torch.zeros_like(b_t)
@@ -356,10 +357,11 @@ def encode_frame_to_nal(
         b_pred, flow_half, _, alpha, temp_ent_ctx = codec.motion.decode_with_context(
             v_hat, ll1_ref_d, f_ref_hat=f_ref_d
         )
+        f_warp_h8_enc = getattr(codec.motion, "_last_f_warp_h8", None)
 
-    # 4. Conditional Analysis + Optional Semidefinite Latent RDO + Centered Encrypted Hyperprior
+    # 4. Feature-Domain Conditional Analysis + Optional Semidefinite Latent RDO + Centered Encrypted Hyperprior
     x_cond = torch.cat([b_t - b_pred, b_t * (1.0 - alpha), b_pred], dim=1)
-    r_scaled = codec.encoder(x_cond) * g_enc
+    r_scaled = codec.encoder(x_cond, f_warp_h8=f_warp_h8_enc) * g_enc
 
     z_mean_d = codec.z_mean.to(device=device, dtype=dtype)
     z_centered = codec.hyper.encode(r_scaled) - z_mean_d
@@ -379,6 +381,7 @@ def encode_frame_to_nal(
             include_detail=include_detail,
             steps=rdo_steps,
             color_space=color_space,
+            f_warp_h8=f_warp_h8_enc,
         )
     z_sidx_t = log_sigmas_to_scale_indices_torch(codec.z_log_scale)
     z_sig_q = scale_indices_to_sigmas_torch(z_sidx_t)
@@ -465,7 +468,9 @@ def encode_frame_to_nal(
     )
 
     # 6. Reconstruct Base `b_hat`, TCM Feature State `f_hat` & CrossBandDetailPredictor Prior `d_base_pred`
-    dec_out, f_hat_e = codec.decoder.forward_with_tcm(r_hat_scaled * g_dec, tcm_ch=codec.motion.tcm_ch)
+    dec_out, f_hat_e = codec.decoder.forward_with_tcm(
+        r_hat_scaled * g_dec, tcm_ch=codec.motion.tcm_ch, f_warp_h8=f_warp_h8_enc
+    )
     b_hat = b_pred + dec_out
     b_hat_np = b_hat.float().cpu().numpy()[0]
     d_base_pred_np = codec.detail_predictor(b_hat).float().cpu().numpy()[0]  # [3, H/2, W/2]
@@ -921,7 +926,7 @@ def decode_nal_to_frame(
             if f_ref_hat is None
             else (f_ref_hat if (f_ref_hat.device == device and f_ref_hat.dtype == dtype) else f_ref_hat.to(device=device, dtype=dtype))
         )
-        temp_ent_ctx, f_warp_h8 = codec.motion.apply_tcm_context(temp_ent_ctx, flow_half, f_ref_dev)
+        temp_ent_ctx, f_warp_h8 = codec.motion.apply_tcm_context(temp_ent_ctx, flow_half, f_ref_dev, h16=mot_h16)
         psi = codec.context.fuse_prior(phi, temp_ent_ctx)
         if need_warp_detail and flow_half is not None:
             flow_f32_t = flow_half[0].float()
@@ -983,9 +988,11 @@ def decode_nal_to_frame(
     gpu_idwt_active = bool(use_gpu_idwt and device.type in ("cuda", "mps") and det_ch == 3)
     t_synth_0 = time.perf_counter()
     if need_ll1_ref:
-        dec_out, f_hat_t = codec.decoder.forward_with_tcm(r_hat_unscaled, tcm_ch=codec.motion.tcm_ch)
+        dec_out, f_hat_t = codec.decoder.forward_with_tcm(
+            r_hat_unscaled, tcm_ch=codec.motion.tcm_ch, f_warp_h8=f_warp_h8
+        )
     else:
-        dec_out = codec.decoder(r_hat_unscaled)
+        dec_out = codec.decoder(r_hat_unscaled, f_warp_h8=f_warp_h8)
         f_hat_t = None
     b_hat = b_pred + dec_out
     d_base_t: Optional[torch.Tensor] = None

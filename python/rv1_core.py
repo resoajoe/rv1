@@ -352,7 +352,7 @@ class AnalysisEncoder(nn.Module):
     disoccluded/fast-motion regions without doubling misaligned edge energy.
     """
 
-    def __init__(self, in_ch: int = 36, latent_ch: int = 96):
+    def __init__(self, in_ch: int = 36, latent_ch: int = 96, tcm_ch: int = 24):
         super().__init__()
         self.in_ch = in_ch
         self.net = nn.Sequential(
@@ -364,9 +364,18 @@ class AnalysisEncoder(nn.Module):
             GatedConvBlock(latent_ch),
             GatedConvBlock(latent_ch),
         )
+        # v2.0 feature-domain conditional coding: inject warped H/8 TCM features into encoder H/8 stage (zero-init)
+        self.tcm_enc_fuse = nn.Conv2d(tcm_ch, 128, kernel_size=1)
+        nn.init.zeros_(self.tcm_enc_fuse.weight)
+        nn.init.zeros_(self.tcm_enc_fuse.bias)
 
-    def forward(self, x_cond: torch.Tensor) -> torch.Tensor:
-        return self.net(x_cond)
+    def forward(self, x_cond: torch.Tensor, f_warp_h8: Optional[torch.Tensor] = None) -> torch.Tensor:
+        h = self.net[0](x_cond)
+        if f_warp_h8 is not None:
+            h = h + self.tcm_enc_fuse(f_warp_h8)
+        for layer in self.net[1:]:
+            h = layer(h)
+        return h
 
 
 class DepthwiseResBlock(nn.Module):
@@ -390,7 +399,7 @@ class LightweightSynthesisDecoder(nn.Module):
     Preserves exact 16.0x peak GPU VRAM reduction vs. matched 2-stage PixelSpaceSynthesisDecoder.
     """
 
-    def __init__(self, latent_ch: int = 96, out_ch: int = 12):
+    def __init__(self, latent_ch: int = 96, out_ch: int = 12, tcm_ch: int = 24):
         super().__init__()
         self.in_proj = nn.Conv2d(latent_ch, 96, 1)
         self.in_act = nn.GELU()
@@ -399,6 +408,11 @@ class LightweightSynthesisDecoder(nn.Module):
         self.up1 = nn.Conv2d(96, 64 * 4, 1)
         self.ps1 = nn.PixelShuffle(2)  # H/8
 
+        # v2.0 feature-domain conditional synthesis: fuse 4-group warped H/8 TCM features (1,600 params, zero-init)
+        self.tcm_synth_fuse = nn.Conv2d(tcm_ch, 64, kernel_size=1)
+        nn.init.zeros_(self.tcm_synth_fuse.weight)
+        nn.init.zeros_(self.tcm_synth_fuse.bias)
+
         self.res2a = DepthwiseResBlock(64)
         self.res2b = DepthwiseResBlock(64)
         self.up2 = nn.Conv2d(64, out_ch * 4, 1)
@@ -406,13 +420,19 @@ class LightweightSynthesisDecoder(nn.Module):
         nn.init.normal_(self.up2.weight, mean=0.0, std=0.005)
         nn.init.zeros_(self.up2.bias)
 
-    def forward(self, y_hat: torch.Tensor) -> torch.Tensor:
+    def forward(self, y_hat: torch.Tensor, f_warp_h8: Optional[torch.Tensor] = None) -> torch.Tensor:
         h = self.ps1(self.up1(self.res1b(self.res1a(self.in_act(self.in_proj(y_hat))))))
+        if f_warp_h8 is not None:
+            h = h + self.tcm_synth_fuse(f_warp_h8)
         return self.ps2(self.up2(self.res2b(self.res2a(h))))
 
-    def forward_with_tcm(self, y_hat: torch.Tensor, tcm_ch: int = 24) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Emit both Level-2 DWT residual [B, 12, H/4, W/4] and zero-extra-cost H/8 Markov feature state [B, tcm_ch, H/8, W/8]."""
+    def forward_with_tcm(
+        self, y_hat: torch.Tensor, tcm_ch: int = 24, f_warp_h8: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Emit both Level-2 DWT residual [B, 12, H/4, W/4] and H/8 Markov feature state [B, tcm_ch, H/8, W/8]."""
         h8 = self.ps1(self.up1(self.res1b(self.res1a(self.in_act(self.in_proj(y_hat))))))
+        if f_warp_h8 is not None:
+            h8 = h8 + self.tcm_synth_fuse(f_warp_h8)
         f8 = self.res2b(self.res2a(h8))
         return self.ps2(self.up2(f8)), f8[:, :tcm_ch].contiguous()
 
@@ -610,6 +630,16 @@ class QuantizedLatentMotionCodec(nn.Module):
         nn.init.zeros_(self.tcm_ent_proj[-1].weight)
         nn.init.zeros_(self.tcm_ent_proj[-1].bias)
 
+        # v2.0 4-Group Multi-Offset Warping head at H/8 (handles occlusions & multi-motion boundaries; zero-init)
+        self.tcm_offset_head = nn.Sequential(
+            nn.Conv2d(64, 32, kernel_size=1),
+            nn.GELU(),
+            nn.Conv2d(32, 12 * 4, kernel_size=1),
+            nn.PixelShuffle(2),  # [B, 12, H/8, W/8]: 4 groups x (dx, dy) + 4 spatial gates
+        )
+        nn.init.zeros_(self.tcm_offset_head[2].weight)
+        nn.init.zeros_(self.tcm_offset_head[2].bias)
+
         # v1.7 lean 3-kernel H/8 -> H/4 TCM base head (~2.5x faster than v1.6)
         self.tcm_base_head = nn.Sequential(
             nn.Conv2d(tcm_ch, tcm_ch, kernel_size=3, padding=1, groups=tcm_ch, bias=False),
@@ -724,12 +754,26 @@ class QuantizedLatentMotionCodec(nn.Module):
         temp_ent_ctx: torch.Tensor,
         flow_half: torch.Tensor,
         f_ref_hat: Optional[torch.Tensor],
+        h16: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """Warp reference H/8 decoder Markov features and enrich H/16 temporal entropy context (<0.2 ms at 4K)."""
+        """Warp reference H/8 decoder Markov features via 4-group multi-offset diversity and enrich H/16 entropy context."""
         if f_ref_hat is None:
             return temp_ent_ctx, None
         flow_h8 = F.avg_pool2d(flow_half, 4, stride=4) * 0.25
-        f_warp_h8 = self.warp_latent(f_ref_hat, flow_h8)
+        if h16 is not None:
+            off = self.tcm_offset_head(h16)
+            delta_flows = torch.tanh(off[:, :8]) * 4.0
+            gates = 1.0 + 0.5 * torch.tanh(off[:, 8:12])
+            g_ch = f_ref_hat.shape[1] // 4
+            warped_groups = []
+            for g in range(4):
+                fg = f_ref_hat[:, g * g_ch : (g + 1) * g_ch]
+                dfg = delta_flows[:, g * 2 : (g + 1) * 2]
+                wg = self.warp_latent(fg, flow_h8 + dfg) * gates[:, g : g + 1]
+                warped_groups.append(wg)
+            f_warp_h8 = torch.cat(warped_groups, dim=1)
+        else:
+            f_warp_h8 = self.warp_latent(f_ref_hat, flow_h8)
         return temp_ent_ctx + self.tcm_ent_proj(f_warp_h8), f_warp_h8
 
     def warp_and_dwt_base(
@@ -775,7 +819,8 @@ class QuantizedLatentMotionCodec(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         h16, temp_ent_ctx = self.decode_stage1(v_hat)
         flow_half, alpha, m_ctx = self.decode_flow_and_alpha(h16, ll1_ref_hat.shape[-2:])
-        temp_ent_ctx, f_warp_h8 = self.apply_tcm_context(temp_ent_ctx, flow_half, f_ref_hat)
+        temp_ent_ctx, f_warp_h8 = self.apply_tcm_context(temp_ent_ctx, flow_half, f_ref_hat, h16=h16)
+        self._last_f_warp_h8 = f_warp_h8
         b_pred, ll1_warped = self.warp_and_dwt_base(ll1_ref_hat, flow_half, alpha, m_ctx, f_warp_h8)
         return b_pred, flow_half, ll1_warped, alpha, temp_ent_ctx
 
@@ -838,6 +883,10 @@ class SCCharmContextModel(nn.Module):
             nn.Conv2d(phi_ch + temp_ctx_ch, psi_ch, kernel_size=1),
             nn.GELU(),
         )
+        # v2.0 spatial 3x3 mixing of fused hyperprior + temporal context at H/16 (zero-init pw -> identity at ep 0)
+        self.prior_spatial = DepthwiseResBlock(psi_ch)
+        nn.init.zeros_(self.prior_spatial.pw.weight)
+        nn.init.zeros_(self.prior_spatial.pw.bias)
         # Wavefront 1: Slice A Even conditioned directly on hyperprior `phi` (enables 100% GPU motion.decode overlap!)
         self.wf1_head = nn.Sequential(
             nn.Conv2d(phi_ch, psi_ch, kernel_size=1),
@@ -904,7 +953,7 @@ class SCCharmContextModel(nn.Module):
         if temp_ent_ctx is None:
             B, _, H, W = phi.shape
             temp_ent_ctx = torch.zeros((B, 48, H, W), device=phi.device, dtype=phi.dtype)
-        return self.prior_fuse(torch.cat([phi, temp_ent_ctx], dim=1))
+        return self.prior_spatial(self.prior_fuse(torch.cat([phi, temp_ent_ctx], dim=1)))
 
     def predict_wf1(self, phi: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         return self._split_params(self.wf1_head(phi))
@@ -1260,8 +1309,9 @@ class ResoaV1Codec(nn.Module):
             if f_ref_hat is None:
                 f_ref_hat = f_ref_auto
 
-        # 2. Phase-Coherent 2-Scale Wavelet Inter Prediction + Temporal Contextual Memory (TCM)
+        # 2. Phase-Coherent 2-Scale Wavelet Inter Prediction + 4-Group Multi-Offset TCM
         bpp_m = torch.zeros((), device=rgb_t.device)
+        f_warp_h8: Optional[torch.Tensor] = None
         if ll1_ref_hat is None:
             b_pred = self.motion.neutral_base_prior(b_t.shape, b_t.device, b_t.dtype)
             alpha = torch.zeros_like(b_t)
@@ -1278,10 +1328,11 @@ class ResoaV1Codec(nn.Module):
             b_pred, flow, ll1_warped, alpha, temp_ent_ctx = self.motion.decode_with_context(
                 v_hat_ste * gv_dec, ll1_ref_hat, f_ref_hat=f_ref_hat
             )
+            f_warp_h8 = getattr(self.motion, "_last_f_warp_h8", None)
 
-        # 3. Conditional Analysis Transform + Variable-Rate Gain Scaling
+        # 3. Feature-Domain Conditional Analysis Transform + Variable-Rate Gain Scaling
         x_cond = torch.cat([b_t - b_pred, b_t * (1.0 - alpha), b_pred], dim=1)
-        r_scaled = self.encoder(x_cond) * g_enc
+        r_scaled = self.encoder(x_cond, f_warp_h8=f_warp_h8) * g_enc
 
         # 4. Centered Zero-Mean Hyperprior
         z_raw = self.hyper.encode(r_scaled) - self.z_mean
@@ -1326,9 +1377,9 @@ class ResoaV1Codec(nn.Module):
         bpp_z = -torch.sum(torch.log2(p_z)) / num_pixels
         total_bpp = bpp_r + bpp_z + bpp_m
 
-        # 6. Inverse Variable-Rate Gain + Lightweight Synthesis + Cross-Band Detail Prior & 2-Level Inverse DWT
+        # 6. Inverse Variable-Rate Gain + Feature-Domain Conditional Synthesis + Cross-Band Detail Prior
         r_hat_unscaled = r_hat_scaled * g_dec
-        dec_out, f_hat = self.decoder.forward_with_tcm(r_hat_unscaled, tcm_ch=self.motion.tcm_ch)
+        dec_out, f_hat = self.decoder.forward_with_tcm(r_hat_unscaled, tcm_ch=self.motion.tcm_ch, f_warp_h8=f_warp_h8)
         b_hat = b_pred + dec_out
         d_base_pred = self.detail_predictor(b_hat)  # [B, 3, H/2, W/2] -> (LH1_Y, HL1_Y, HH1_Y)
         d_gt_luma = torch.cat([LH1[:, 0:1], HL1[:, 0:1], HH1[:, 0:1]], dim=1)
@@ -1402,6 +1453,7 @@ class ResoaV1Codec(nn.Module):
         steps: int = 5,
         lr: float = 0.045,
         color_space: str = "bt709",
+        f_warp_h8: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         v1.6 Encoder-Only Semidefinite Latent RDO (0 decoder params, 0.00 ms decode overhead, 0 header bits).
@@ -1423,6 +1475,7 @@ class ResoaV1Codec(nn.Module):
         b_pred_det = b_pred.detach()
         g_dec_det = g_dec.detach()
         temp_ctx_det = temp_ent_ctx.detach() if temp_ent_ctx is not None else None
+        f_warp_det = f_warp_h8.detach() if f_warp_h8 is not None else None
         rgb_gt_f = rgb_target.detach().float()
         d_gt_det = d_gt_luma.detach().to(dtype)
         d_gt_f = d_gt_luma.detach().float()
@@ -1492,7 +1545,7 @@ class ResoaV1Codec(nn.Module):
                     )
                     bits_z = torch.sum(torch.clamp(0.7213475204444817 * (z_opt * z_opt) / z_sig2, max=16.0))
 
-                    b_hat = b_pred_det + self.decoder(r_ste * g_dec_det)
+                    b_hat = b_pred_det + self.decoder(r_ste * g_dec_det, f_warp_h8=f_warp_det)
                     d_pred = self.detail_predictor(b_hat)
                     LL1_h = self.dwt.inverse(*b_hat.chunk(4, dim=1))
 

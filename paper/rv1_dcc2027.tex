@@ -95,7 +95,7 @@ Table~\ref{tab:vram} reports actual peak FP16 GPU memory on Apple M3 Max (MPS) a
 4K P1 (\texttt{Netflix\_Aerial}) & 19.21 & 4.96 & 0.49 & 0.72 & 3.35 & \textbf{27.97 (35.8)} \\
 \midrule
 \multicolumn{6}{l}{M3 Max Native 4K 8-frame P mean (\texttt{BarScene} / \texttt{Aerial})} & \textbf{31.25 / 32.40} \\
-\multicolumn{6}{l}{Physical Jetson AGX Orin 64 GB (v1.6.0 CUDA FP16, FAIL)} & 65.73 (15.2) \\
+\multicolumn{6}{l}{Physical Jetson AGX Orin 64 GB (v1.7.0 safe TRT / PyTorch, FAIL)} & 55.89 / 56.05 \\
 \bottomrule
 \multicolumn{7}{l}{\tiny $^\ast$Detail 2D-rANS and ML-DSA-65 (I) / Merkle (P) STC run asynchronously on \texttt{bg\_pool(4)}.}
 \end{tabular}
@@ -166,13 +166,13 @@ VP9 \texttt{c4, crf 57--23} & 0.044--0.543 & 29.30--37.36 & 0.940--0.990 & 69.3-
 x265 \texttt{med, crf 40--22} & 0.021--0.268 & 27.30--34.83 & 0.903--0.985 & 51.1--97.9 & 1.45$\times$ (+45.3\%) \\
 x264 \texttt{med, crf 40--22} & 0.026--0.288 & 26.59--34.85 & 0.884--0.985 & 44.5--98.1 & 1.68$\times$ (+68.5\%) \\
 \midrule
-RV1 \texttt{q0\_low} ($q=0.0$) & 0.1776 & 29.27 & 0.9531 & 69.2 & \textbf{4.81$\times$}$^\ast$ \\
-RV1 \texttt{q1\_medlow} ($q=1.0$) & 0.2584 & 30.75 & 0.9689 & 81.7 & (+379.9\% PSNR) \\
-RV1 \texttt{q2\_med} ($q=2.0$) & 0.4347 & 32.64 & 0.9805 & 93.3 & \textbf{4.43$\times$ VMAF} \\
-RV1 \texttt{q3\_high} ($q=2.7$) & 0.6053 & 33.96 & 0.9852 & 97.0 & \textbf{3.57$\times$ SSIM} \\
-RV1 \texttt{q4\_uhigh} ($q=3.0$) & 0.7090 & 34.56 & 0.9866 & 97.7 & 128/128 STC \\
+RV1 \texttt{q0\_low} ($q=0.0$) & 0.1634 & 29.54 & 0.9559 & 71.5 & \textbf{4.06$\times$}$^\ast$ \\
+RV1 \texttt{q1\_medlow} ($q=1.0$) & 0.2414 & 31.05 & 0.9708 & 83.9 & (+304.7\% PSNR) \\
+RV1 \texttt{q2\_med} ($q=2.0$) & 0.4247 & 33.00 & 0.9818 & 95.2 & \textbf{3.75$\times$ VMAF} \\
+RV1 \texttt{q3\_high} ($q=2.7$) & 0.6104 & 34.42 & 0.9863 & 97.6 & \textbf{3.07$\times$ SSIM} \\
+RV1 \texttt{q4\_uhigh} ($q=3.0$) & 0.7208 & 35.15 & 0.9878 & 97.9 & 2.85$\times$ x265 / 2.46$\times$ x264 \\
 \bottomrule
-\multicolumn{6}{l}{\tiny $^\ast$1 committed checkpoint; exact equal-PSNR ratio over $5.15\text{ dB}$ overlap ($29.41\text{--}34.56\text{ dB}$); $3.30\times$ vs. x265, $2.82\times$ vs. x264.}
+\multicolumn{6}{l}{\tiny $^\ast$1 committed checkpoint; exact equal-PSNR ratio over $5.61\text{ dB}$ overlap ($29.54\text{--}35.15\text{ dB}$); $2.00\times$ vs. x264 MS-SSIM.}
 \end{tabular}
 \end{table}
 

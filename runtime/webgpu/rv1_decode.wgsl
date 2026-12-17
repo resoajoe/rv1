@@ -410,6 +410,46 @@ fn warp_latent_border(@builtin(global_invocation_id) gid: vec3<u32>) {
         input_buf[c_off + y1 * W + x1] * (wx * wy);
 }
 
+// v2.0 4-Group Multi-Offset Latent Warp: input_buf = ref [24, H, W], weight_buf = flow [2, H, W], bias_buf = off [12, H, W] -> output_buf [24, H, W]
+@compute @workgroup_size(16, 16, 1)
+fn warp_latent_multigroup(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x;
+    let y = gid.y;
+    let c = gid.z;
+    let W = conv_u.in_w;
+    let H = conv_u.in_h;
+    if (x >= W || y >= H || c >= conv_u.in_ch) {
+        return;
+    }
+
+    let hw = H * W;
+    let p = y * W + x;
+    let g = c / 6u;
+    let dx = tanh(bias_buf[(g * 2u) * hw + p]) * 4.0;
+    let dy = tanh(bias_buf[(g * 2u + 1u) * hw + p]) * 4.0;
+    let gate = 1.0 + 0.5 * tanh(bias_buf[(8u + g) * hw + p]);
+    let max_x = f32(W - 1u);
+    let max_y = f32(H - 1u);
+    let gx = clamp(f32(x) + weight_buf[p] + dx, 0.0, max_x);
+    let gy = clamp(f32(y) + weight_buf[hw + p] + dy, 0.0, max_y);
+    let x0 = u32(floor(gx));
+    let y0 = u32(floor(gy));
+    let x1 = min(W - 1u, x0 + 1u);
+    let y1 = min(H - 1u, y0 + 1u);
+    let wx = gx - f32(x0);
+    let wy = gy - f32(y0);
+    let iwx = 1.0 - wx;
+    let iwy = 1.0 - wy;
+
+    let c_off = c * hw;
+    let val =
+        input_buf[c_off + y0 * W + x0] * (iwx * iwy) +
+        input_buf[c_off + y0 * W + x1] * (wx * iwy) +
+        input_buf[c_off + y1 * W + x0] * (iwx * wy) +
+        input_buf[c_off + y1 * W + x1] * (wx * wy);
+    output_buf[c_off + p] = val * gate;
+}
+
 fn dwt53_low(k: i32) -> f32 {
     if (k == 0 || k == 4) { return -0.125; }
     if (k == 1 || k == 3) { return 0.25; }
