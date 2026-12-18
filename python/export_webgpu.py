@@ -15,20 +15,34 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rv1_core import LightweightSynthesisDecoder, ResoaV1Codec
 
 
+ENTROPY_FP32_PREFIXES = (
+    "hyper.h_s.",
+    "context.",
+    "motion.ms_stage1.",
+    "motion.v_log_scale",
+    "z_mean",
+    "z_log_scale",
+    "log_gain_dec",
+    "log_gain_v_dec",
+)
+
+
 def _pack_named_tensors(
     items: Iterable[Tuple[str, torch.Tensor]],
     out_bin_path: str,
     out_manifest_path: str,
     dtype: str = "float16",
     fmt_name: str = "rv1_webgpu_weights_v1",
+    entropy_fp32: bool = False,
 ) -> Dict[str, Any]:
-    np_dtype = np.float16 if dtype == "float16" else np.float32
     tensors: List[Dict[str, Any]] = []
     chunks: List[bytes] = []
     offset = 0
     total_params = 0
 
     for name, param in items:
+        t_dtype = "float32" if (entropy_fp32 and name.startswith(ENTROPY_FP32_PREFIXES)) else dtype
+        np_dtype = np.float16 if t_dtype == "float16" else np.float32
         arr = np.ascontiguousarray(param.detach().cpu().numpy().astype(np_dtype))
         total_params += int(arr.size)
         raw_exact = arr.tobytes()
@@ -38,7 +52,7 @@ def _pack_named_tensors(
             {
                 "name": name,
                 "shape": list(arr.shape),
-                "dtype": dtype,
+                "dtype": t_dtype,
                 "byteOffset": offset,
                 "byteLength": len(raw_exact),
             }
@@ -101,7 +115,7 @@ def export_full_client_to_webgpu(
     )
     selected = [(k, v) for k, v in codec.state_dict().items() if k.startswith(client_prefixes)]
     return _pack_named_tensors(
-        selected, out_bin_path, out_manifest_path, dtype=dtype, fmt_name="rv1_webgpu_client_v16"
+        selected, out_bin_path, out_manifest_path, dtype=dtype, fmt_name="rv1_webgpu_client_v16", entropy_fp32=True
     )
 
 
