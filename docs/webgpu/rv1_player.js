@@ -224,7 +224,7 @@ export class Rv1WebGpuDecoder {
       });
     return {
       bufLL1: mk(3 * h2 * w2),
-      bufFHat: mk(24 * h8 * w8),
+      bufFHat: mk(48 * h8 * w8),
       bufYCbCr: mk(3 * padH * padW),
       bufQDetailDpb: mk(3 * h2 * w2),
       destroy() {
@@ -332,26 +332,26 @@ export class Rv1WebGpuDecoder {
       bufMotRaw: mkStorage(26 * hw4),
       bufFlowHalf: mkStorage(2 * hw2),
       bufFlowH8: mkStorage(2 * hw8),
-      bufFWarpH8: mkStorage(24 * hw8),
+      bufFWarpH8: mkStorage(48 * hw8, GPUBufferUsage.COPY_DST),
       bufTcmEntMid: mkStorage(32 * yHw),
-      bufTcmBaseA: mkStorage(24 * hw8),
-      bufTcmBaseTmp: mkStorage(24 * hw8),
+      bufTcmBaseA: mkStorage(48 * hw8),
+      bufTcmBaseTmp: mkStorage(48 * hw8),
       bufTcmBaseUp: mkStorage(48 * hw8),
 
       bufLL1Warped: mkStorage(3 * hw2),
       bufBWarp: mkStorage(12 * hw4),
       bufWrA: mkStorage(24 * hw4),
       bufWrTmp: mkStorage(24 * hw4),
-      bufBPred: mkStorage(12 * hw4),
+      bufBPred: mkStorage(12 * hw4, GPUBufferUsage.COPY_DST),
       bufNeutralPred,
 
       bufWarpedY: mkStorage(padH * padW),
       bufLiftMid: mkStorage(2 * padH * w2),
-      bufWarpPred3: mkStorage(3 * hw2),
+      bufWarpPred3: mkStorage(3 * hw2, GPUBufferUsage.COPY_DST),
 
       // External CPU-ref fallback upload buffers (when decodeNal is called outside container DPB)
       bufExtLL1Ref: mkStorage(3 * hw2, GPUBufferUsage.COPY_DST),
-      bufExtFHatRef: mkStorage(24 * hw8, GPUBufferUsage.COPY_DST),
+      bufExtFHatRef: mkStorage(48 * hw8, GPUBufferUsage.COPY_DST),
       bufExtYCbCrRef: mkStorage(3 * padH * padW, GPUBufferUsage.COPY_DST),
       bufExtQDetRef: mkStorage(3 * hw2, GPUBufferUsage.COPY_DST),
 
@@ -389,20 +389,20 @@ export class Rv1WebGpuDecoder {
       bufCtx96A: mkStorage(96 * yHw),
       bufCtx96B: mkStorage(96 * yHw),
       bufRaFullRbEven: mkStorage(96 * yHw),
-      bufGDec: mkStorage(96, GPUBufferUsage.COPY_DST),
-      bufYHat: mkStorage(96 * yHw),
+      bufGDec: mkStorage(128, GPUBufferUsage.COPY_DST),
+      bufYHat: mkStorage(128 * yHw, GPUBufferUsage.COPY_DST),
 
       // Synthesis + Detail Prior + 2-Level 5/3 iDWT + RGBA8
-      bufH16A: mkStorage(96 * yHw),
-      bufH16Tmp: mkStorage(96 * yHw),
-      bufUp1: mkStorage(256 * yHw),
-      bufH8A: mkStorage(64 * hw8, GPUBufferUsage.COPY_SRC),
-      bufH8Tmp: mkStorage(64 * hw8),
+      bufH16A: mkStorage(128 * yHw),
+      bufH16Tmp: mkStorage(128 * yHw),
+      bufUp1: mkStorage(384 * yHw),
+      bufH8A: mkStorage(96 * hw8, GPUBufferUsage.COPY_SRC),
+      bufH8Tmp: mkStorage(96 * hw8),
       bufUp2: mkStorage(48 * hw8),
       bufBHat: mkStorage(12 * hw4),
 
-      bufDetF: mkStorage(24 * hw4),
-      bufDetTmp: mkStorage(24 * hw4),
+      bufDetF: mkStorage(32 * hw4),
+      bufDetTmp: mkStorage(32 * hw4),
       bufDetUp: mkStorage(12 * hw4),
       bufDBasePred3: mkStorage(3 * hw2),
       bufQWireF32: mkStorage(3 * hw2, GPUBufferUsage.COPY_DST),
@@ -487,7 +487,275 @@ export class Rv1WebGpuDecoder {
       };
     }
 
+    if (this.gpuWeights && this.gpuWeights["context.sp0.0.weight"]) {
+      return await this._decodeNalV4WebGpu(activeNal, options, wasm, tTotal0);
+    }
     return await this._decodeNalFullWebGpu(activeNal, options, wasm, tTotal0);
+  }
+
+  async _decodeNalV4WebGpu(activeNal, options, wasm, tTotal0) {
+    const dev = this.device;
+    const w = this.gpuWeights;
+    const p = this.pipelines;
+    const cw = this.clientWeights;
+
+    // 1. Exact IEEE-754 + WASM SIMD 5-Wavefront SC-ChARM-4G Entropy, Motion, PQC & Wet-Paper STC
+    const ent = decodeRv1EntropyAndStc(activeNal, cw, {
+      masterSecretBytes: _toBytes(options.masterSecretBytes),
+      dsaPublicKeyBytes: _toBytes(options.dsaPublicKeyBytes),
+      expectedStcSignatureBytes: _toBytes(options.expectedStcSignatureBytes),
+      expectedProvenanceDigestBytes: _toBytes(options.expectedProvenanceDigestBytes),
+      gopAnchorDigestBytes: _toBytes(options.gopAnchorDigestBytes),
+      refFrameDigestBytes: _toBytes(options.refFrameDigestBytes),
+      ll1Ref: options.ll1Ref || null,
+      fRefHat: options.fRefHat || null,
+      qDetailRef: options.qDetailRef || null,
+      ycbcrRef: options.ycbcrRef || null,
+      wasm,
+    });
+    const parsed = ent.parsed;
+    const padH = parsed.padH, padW = parsed.padW, origH = parsed.height, origW = parsed.width;
+    const ws = this._ensureGpuWorkspace(padH, padW, origH, origW);
+
+    const yH = padH >> 4, yW = padW >> 4;
+    const h8 = padH >> 3, w8 = padW >> 3, hw8 = h8 * w8;
+    const h4 = padH >> 2, w4 = padW >> 2, hw4 = h4 * w4;
+    const h2 = padH >> 1, w2 = padW >> 1, hw2 = h2 * w2;
+    const decC16 = cw["decoder.in_proj.weight"].shape[0];
+    const decC8 = cw["decoder.res2a.dw.weight"].shape[0];
+    const tcmCh = cw["motion.tcm_base_head.0.weight"] ? cw["motion.tcm_base_head.0.weight"].shape[0] : 48;
+    const detCh = cw["detail_predictor.in_proj.weight"] ? cw["detail_predictor.in_proj.weight"].shape[0] : 32;
+
+    const tGpu0 = performance.now();
+    dev.queue.writeBuffer(ws.bufYHat, 0, ent.yHat);
+    const isPFrame = Boolean(ent.bPred);
+    if (isPFrame) dev.queue.writeBuffer(ws.bufBPred, 0, ent.bPred);
+    const hasTcm = Boolean(ent.fWarpH8 && w["decoder.tcm_synth_fuse.weight"]);
+    if (hasTcm) dev.queue.writeBuffer(ws.bufFWarpH8, 0, ent.fWarpH8);
+    if (ent.qDetail) dev.queue.writeBuffer(ws.bufQWireF32, 0, Float32Array.from(ent.qDetail));
+    if (ent.warpPred3) dev.queue.writeBuffer(ws.bufWarpPred3, 0, ent.warpPred3);
+
+    let passIdx = 0;
+    const uStaging = ws.uStaging;
+    const allocU = (inW, inH, inCh, outCh, addRes = 0, applyGelu = 0, outW = 0, outH = 0) => {
+      const idx = passIdx++;
+      const off = (idx * UNIFORM_STRIDE) / 4;
+      uStaging[off + 0] = inW >>> 0;
+      uStaging[off + 1] = inH >>> 0;
+      uStaging[off + 2] = inCh >>> 0;
+      uStaging[off + 3] = outCh >>> 0;
+      uStaging[off + 4] = addRes >>> 0;
+      uStaging[off + 5] = applyGelu >>> 0;
+      uStaging[off + 6] = outW >>> 0;
+      uStaging[off + 7] = outH >>> 0;
+      return { buffer: ws.uniformBuf, offset: idx * UNIFORM_STRIDE, size: 32 };
+    };
+    const addPw = (list, inBuf, wName, bName, outBuf, inW, inH, inCh, outCh, addRes = 0, actMode = 0) => {
+      const u = allocU(inW, inH, inCh, outCh, addRes, actMode);
+      const bg = dev.createBindGroup({
+        layout: p.pw1x1.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: u },
+          { binding: 1, resource: { buffer: inBuf } },
+          { binding: 2, resource: { buffer: w[wName] } },
+          { binding: 3, resource: { buffer: w[bName] } },
+          { binding: 4, resource: { buffer: outBuf } },
+        ],
+      });
+      list.push({ pipe: p.pw1x1, bg, gx: Math.ceil(inW / 16), gy: Math.ceil(inH / 16), gz: outCh });
+    };
+    const addPwCat2 = (list, inBuf1, inCh1, inBuf2, inCh2, in2OffCh, wName, bName, outBuf, inW, inH, outCh, actMode = 0) => {
+      const u = allocU(inW, inH, inCh1, outCh, in2OffCh, actMode, inCh2, 0);
+      const bg = dev.createBindGroup({
+        layout: p.pw1x1Cat2.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: u },
+          { binding: 1, resource: { buffer: inBuf1 } },
+          { binding: 2, resource: { buffer: w[wName] } },
+          { binding: 3, resource: { buffer: w[bName] } },
+          { binding: 4, resource: { buffer: outBuf } },
+          { binding: 6, resource: { buffer: inBuf2 } },
+        ],
+      });
+      list.push({ pipe: p.pw1x1Cat2, bg, gx: Math.ceil(inW / 16), gy: Math.ceil(inH / 16), gz: outCh });
+    };
+    const addDw3x3Gelu = (list, inBuf, wName, outBuf, inW, inH, ch) => {
+      const u = allocU(inW, inH, ch, ch, 0, 1);
+      const bg = dev.createBindGroup({
+        layout: p.dw3x3.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: u },
+          { binding: 1, resource: { buffer: inBuf } },
+          { binding: 2, resource: { buffer: w[wName] } },
+          { binding: 4, resource: { buffer: outBuf } },
+        ],
+      });
+      list.push({ pipe: p.dw3x3, bg, gx: Math.ceil(inW / 16), gy: Math.ceil(inH / 16), gz: ch });
+    };
+    const addResBlock = (list, bufMain, bufTmp, prefix, inW, inH, ch) => {
+      addDw3x3Gelu(list, bufMain, `${prefix}.dw.weight`, bufTmp, inW, inH, ch);
+      addPw(list, bufTmp, `${prefix}.pw.weight`, `${prefix}.pw.bias`, bufMain, inW, inH, ch, ch, 1, 0);
+    };
+    const addPs2x = (list, inBuf, outBuf, inW, inH, outCh, resMode = 0, resBuf = null, actMode = 0) => {
+      const u = allocU(inW, inH, outCh * 4, outCh, resMode, actMode);
+      const bg = dev.createBindGroup({
+        layout: p.ps2x.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: u },
+          { binding: 1, resource: { buffer: inBuf } },
+          { binding: 4, resource: { buffer: outBuf } },
+          { binding: 6, resource: { buffer: resBuf || w.dummy } },
+        ],
+      });
+      list.push({ pipe: p.ps2x, bg, gx: Math.ceil((inW * 2) / 16), gy: Math.ceil((inH * 2) / 16), gz: outCh });
+    };
+    const addIdwt = (list, pipe, lowRes, highRes, outBuf, inW, inH, dispW, dispH) => {
+      const u = allocU(inW, inH, 3, 3);
+      const bg = dev.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: u },
+          { binding: 1, resource: lowRes },
+          { binding: 2, resource: highRes },
+          { binding: 4, resource: { buffer: outBuf } },
+        ],
+      });
+      list.push({ pipe, bg, gx: Math.ceil(dispW / 16), gy: Math.ceil(dispH / 16), gz: 3 });
+    };
+
+    const subA = [];
+    addPw(subA, ws.bufYHat, "decoder.in_proj.weight", "decoder.in_proj.bias", ws.bufH16A, yW, yH, decC16, decC16, 0, 1);
+    addResBlock(subA, ws.bufH16A, ws.bufH16Tmp, "decoder.res1a", yW, yH, decC16);
+    addResBlock(subA, ws.bufH16A, ws.bufH16Tmp, "decoder.res1b", yW, yH, decC16);
+    if (w["decoder.res1c.dw.weight"]) addResBlock(subA, ws.bufH16A, ws.bufH16Tmp, "decoder.res1c", yW, yH, decC16);
+    addPw(subA, ws.bufH16A, "decoder.up1.weight", "decoder.up1.bias", ws.bufUp1, yW, yH, decC16, decC8 * 4, 0, 0);
+    addPs2x(subA, ws.bufUp1, ws.bufH8A, yW, yH, decC8, 0, null, 0);
+    if (hasTcm) addPw(subA, ws.bufFWarpH8, "decoder.tcm_synth_fuse.weight", "decoder.tcm_synth_fuse.bias", ws.bufH8A, w8, h8, tcmCh, decC8, 1, 0);
+    addResBlock(subA, ws.bufH8A, ws.bufH8Tmp, "decoder.res2a", w8, h8, decC8);
+    addResBlock(subA, ws.bufH8A, ws.bufH8Tmp, "decoder.res2b", w8, h8, decC8);
+    addPw(subA, ws.bufH8A, "decoder.up2.weight", "decoder.up2.bias", ws.bufUp2, w8, h8, decC8, 48, 0, 0);
+    addPs2x(subA, ws.bufUp2, ws.bufBHat, w8, h8, 12, isPFrame ? 2 : 1, isPFrame ? ws.bufBPred : null, 0);
+    if (w["post_fuse.0.weight"]) {
+      addPwCat2(subA, ws.bufBHat, 12, isPFrame ? ws.bufBPred : ws.bufNeutralPred, 12, 0, "post_fuse.0.weight", "post_fuse.0.bias", ws.bufWrA, w4, h4, 16, 1);
+      addDw3x3Gelu(subA, ws.bufWrA, "post_fuse.2.weight", ws.bufWrTmp, w4, h4, 16);
+      addPw(subA, ws.bufWrTmp, "post_fuse.4.weight", "post_fuse.4.bias", ws.bufBHat, w4, h4, 16, 12, 1, 0);
+    }
+
+    const hasDetailStream = Boolean(ent.qDetail);
+    const runDetailPrior = Boolean(w["detail_predictor.in_proj.weight"] && (!hasDetailStream || !ent.isDetailInter));
+    if (runDetailPrior) {
+      addPw(subA, ws.bufBHat, "detail_predictor.in_proj.weight", "detail_predictor.in_proj.bias", ws.bufDetF, w4, h4, 12, detCh, 0, 1);
+      addResBlock(subA, ws.bufDetF, ws.bufDetTmp, "detail_predictor.res1", w4, h4, detCh);
+      addResBlock(subA, ws.bufDetF, ws.bufDetTmp, "detail_predictor.res2", w4, h4, detCh);
+      addPw(subA, ws.bufDetF, "detail_predictor.out_proj.weight", "detail_predictor.out_proj.bias", ws.bufDetUp, w4, h4, detCh, 12, 0, 0);
+      addPs2x(subA, ws.bufDetUp, ws.bufDBasePred3, w4, h4, 3, 0, null, 0);
+    }
+
+    let detComposeMode = 0;
+    if (!hasDetailStream) detComposeMode = runDetailPrior ? 2 : 0;
+    else if (ent.isDetailInter && ent.isFlowWarpedDetail && ent.warpPred3) detComposeMode = 3;
+    else if (!ent.isDetailInter && ent.isFlowWarpedDetail && ent.warpPred3 && runDetailPrior) detComposeMode = 4;
+    else if (runDetailPrior) detComposeMode = 2;
+
+    {
+      const stepBits = _f32ToU32Bits(parsed.detailStep);
+      const u = allocU(hw2, 3, 3, 6, detComposeMode, hasDetailStream ? 1 : 0, stepBits, 0);
+      const bg = dev.createBindGroup({
+        layout: p.composeDet.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: u },
+          { binding: 1, resource: { buffer: ws.bufQWireF32 } },
+          { binding: 2, resource: { buffer: runDetailPrior ? ws.bufDBasePred3 : w.dummy } },
+          { binding: 4, resource: { buffer: ws.bufDetCompose6 } },
+          { binding: 6, resource: { buffer: ent.warpPred3 ? ws.bufWarpPred3 : w.dummy } },
+          { binding: 7, resource: { buffer: w.dummy } },
+        ],
+      });
+      subA.push({ pipe: p.composeDet, bg, gx: Math.ceil(hw2 / 64), gy: 3, gz: 1 });
+    }
+
+    const subBytes4 = 3 * hw4 * 4;
+    addIdwt(subA, p.idwtV, { buffer: ws.bufBHat, offset: 0, size: subBytes4 }, { buffer: ws.bufBHat, offset: subBytes4, size: subBytes4 }, ws.bufSw2, w4, h4, w4, h4);
+    addIdwt(subA, p.idwtV, { buffer: ws.bufBHat, offset: 2 * subBytes4, size: subBytes4 }, { buffer: ws.bufBHat, offset: 3 * subBytes4, size: subBytes4 }, ws.bufDw2, w4, h4, w4, h4);
+    addIdwt(subA, p.idwtH, { buffer: ws.bufSw2 }, { buffer: ws.bufDw2 }, ws.bufLL1, w4, h2, w4, h2);
+
+    const subB = [];
+    addIdwt(subB, p.idwtV, { buffer: ws.bufLL1 }, { buffer: ws.bufLH1 }, ws.bufSw1, w2, h2, w2, h2);
+    addIdwt(subB, p.idwtV, { buffer: ws.bufHL1 }, { buffer: ws.bufHH1 }, ws.bufDw1, w2, h2, w2, h2);
+    addIdwt(subB, p.idwtH, { buffer: ws.bufSw1 }, { buffer: ws.bufDw1 }, ws.bufYCbCr, w2, padH, w2, padH);
+    {
+      const u = allocU(padW, padH, 3, 4, options.colorSpace === "bt2020" ? 1 : 0, options.toneMapPqHdr ? 1 : 0, origW, origH);
+      const bg = dev.createBindGroup({
+        layout: p.ycbcr2rgba.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: u },
+          { binding: 1, resource: { buffer: ws.bufYCbCr } },
+          { binding: 5, resource: { buffer: ws.bufRgba } },
+        ],
+      });
+      subB.push({ pipe: p.ycbcr2rgba, bg, gx: Math.ceil(origW / 16), gy: Math.ceil(origH / 16), gz: 1 });
+    }
+
+    const needRefs = Boolean(options.returnRefs);
+    const ll1ByteLen = 3 * hw2 * 4, fHatByteLen = tcmCh * hw8 * 4, ycbcrByteLen = 3 * padH * padW * 4, lumaPlaneBytes = hw2 * 4;
+    const tmpLL1 = needRefs ? dev.createBuffer({ size: ll1ByteLen, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }) : null;
+    const tmpFHat = needRefs ? dev.createBuffer({ size: fHatByteLen, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }) : null;
+    const tmpYCbCr = needRefs ? dev.createBuffer({ size: ycbcrByteLen, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }) : null;
+    const tmpQDet = needRefs ? dev.createBuffer({ size: ll1ByteLen, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }) : null;
+
+    dev.queue.writeBuffer(ws.uniformBuf, 0, uStaging.buffer, 0, passIdx * UNIFORM_STRIDE);
+    const enc = dev.createCommandEncoder();
+    for (const d of subA) { const ps = enc.beginComputePass(); ps.setPipeline(d.pipe); ps.setBindGroup(0, d.bg); ps.dispatchWorkgroups(d.gx, d.gy, d.gz); ps.end(); }
+    enc.copyBufferToBuffer(ws.bufDetCompose6, 0, ws.bufLH1, 0, lumaPlaneBytes);
+    enc.copyBufferToBuffer(ws.bufDetCompose6, lumaPlaneBytes, ws.bufHL1, 0, lumaPlaneBytes);
+    enc.copyBufferToBuffer(ws.bufDetCompose6, 2 * lumaPlaneBytes, ws.bufHH1, 0, lumaPlaneBytes);
+    for (const d of subB) { const ps = enc.beginComputePass(); ps.setPipeline(d.pipe); ps.setBindGroup(0, d.bg); ps.dispatchWorkgroups(d.gx, d.gy, d.gz); ps.end(); }
+    enc.copyBufferToBuffer(ws.bufRgba, 0, ws.bufReadRgba, 0, ws.rgbaByteLen);
+    if (needRefs) {
+      enc.copyBufferToBuffer(ws.bufLL1, 0, tmpLL1, 0, ll1ByteLen);
+      enc.copyBufferToBuffer(ws.bufH8A, 0, tmpFHat, 0, fHatByteLen);
+      enc.copyBufferToBuffer(ws.bufYCbCr, 0, tmpYCbCr, 0, ycbcrByteLen);
+      enc.copyBufferToBuffer(ws.bufDetCompose6, ll1ByteLen, tmpQDet, 0, ll1ByteLen);
+    }
+    dev.queue.submit([enc.finish()]);
+
+    const maps = [ws.bufReadRgba.mapAsync(GPUMapMode.READ)];
+    if (needRefs) maps.push(tmpLL1.mapAsync(GPUMapMode.READ), tmpFHat.mapAsync(GPUMapMode.READ), tmpYCbCr.mapAsync(GPUMapMode.READ), tmpQDet.mapAsync(GPUMapMode.READ));
+    await Promise.all(maps);
+    const rgba = new Uint8ClampedArray(ws.bufReadRgba.getMappedRange(), 0, ws.rgbaByteLen).slice();
+    ws.bufReadRgba.unmap();
+    let ll1Ref = null, fRefHat = null, ycbcrRef = null, qDetailDpb = null;
+    if (needRefs) {
+      ll1Ref = new Float32Array(tmpLL1.getMappedRange()).slice(); tmpLL1.unmap(); tmpLL1.destroy();
+      fRefHat = new Float32Array(tmpFHat.getMappedRange()).slice(); tmpFHat.unmap(); tmpFHat.destroy();
+      ycbcrRef = new Float32Array(tmpYCbCr.getMappedRange()).slice(); tmpYCbCr.unmap(); tmpYCbCr.destroy();
+      const qf = new Float32Array(tmpQDet.getMappedRange()); qDetailDpb = Int32Array.from(qf, (v) => Math.round(v)); tmpQDet.unmap(); tmpQDet.destroy();
+    }
+    return {
+      backend: wasm ? "WebGPU Compute (WGSL) + WASM SIMD" : "WebGPU Compute (WGSL)",
+      wasmAccelerated: Boolean(wasm),
+      adapterLabel: this.adapterLabel,
+      rgba,
+      rgba10: null,
+      ll1Ref,
+      fRefHat,
+      ycbcrRef,
+      qDetailDpb,
+      width: origW,
+      height: origH,
+      nalBytes: activeNal.length,
+      parsed,
+      provenanceVerified: ent.provenanceVerified,
+      pqcPublicKeyVerified: Boolean(wasm && options.dsaPublicKeyBytes && ent.stcExtracted?.length === 3309 && ent.provenanceVerified),
+      computedDigest: ent.computedDigest,
+      computedDigestHex: bytesToHex(ent.computedDigest),
+      stcSignatureBytes: ent.stcExtracted ? ent.stcExtracted.length : 0,
+      timings: {
+        ...ent.timings,
+        gpuSynthesisAndIdwtMs: performance.now() - tGpu0,
+        totalMs: performance.now() - tTotal0,
+      },
+    };
   }
 
   async _decodeNalFullWebGpu(activeNal, options, wasm, tTotal0) {
@@ -1461,7 +1729,8 @@ export class Rv1WebGpuDecoder {
     const bitDepth = options.bitDepth || containerInfo.bitDepth || 8;
     const toneMapPqHdr =
       options.toneMapPqHdr !== undefined ? Boolean(options.toneMapPqHdr) : Boolean(containerInfo.isBt2020Pq);
-    const useGpuDpb = Boolean(this.device && !options.returnCpuRefs);
+    const isV4 = Boolean(this.gpuWeights && this.gpuWeights["context.sp0.0.weight"]);
+    const useGpuDpb = Boolean(this.device && !options.returnCpuRefs && !isV4);
 
     // Ring-buffer DPB maps (evicted immediately once localIdx >= lastNeededMap.get(refLocalIdx))
     const gpuRefs = new Map();

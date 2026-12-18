@@ -424,7 +424,7 @@ fn warp_latent_multigroup(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let hw = H * W;
     let p = y * W + x;
-    let g = c / 6u;
+    let g = c / max(1u, conv_u.in_ch / 4u);
     let dx = tanh(bias_buf[(g * 2u) * hw + p]) * 4.0;
     let dy = tanh(bias_buf[(g * 2u + 1u) * hw + p]) * 4.0;
     let gate = 1.0 + 0.5 * tanh(bias_buf[(8u + g) * hw + p]);
