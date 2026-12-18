@@ -603,8 +603,8 @@ export class Rv1WebGpuDecoder {
         entries: [
           { binding: 0, resource: u },
           { binding: 1, resource: { buffer: inBuf } },
+          { binding: 2, resource: { buffer: resBuf || w.dummy } },
           { binding: 4, resource: { buffer: outBuf } },
-          { binding: 6, resource: { buffer: resBuf || w.dummy } },
         ],
       });
       list.push({ pipe: p.ps2x, bg, gx: Math.ceil((inW * 2) / 16), gy: Math.ceil((inH * 2) / 16), gz: outCh });
