@@ -163,7 +163,7 @@ class TestRV1Core(unittest.TestCase):
     def test_v15_cross_band_detail_predictor_and_rdoq(self):
         det_pred = CrossBandDetailPredictor(base_ch=12, det_ch=3)
         n_det = sum(p.numel() for p in det_pred.parameters())
-        self.assertEqual(n_det, 264)
+        self.assertEqual(n_det, 3764)
         self.assertLess(67_088 + n_det, 150_000)
 
         b_hat = torch.randn(1, 12, 16, 16)

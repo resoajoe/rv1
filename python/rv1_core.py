@@ -371,10 +371,15 @@ class AnalysisEncoder(nn.Module):
         # v2.1 asymmetric encoder-only extra capacity (0.00 ms decode cost, zero-init conv2 -> identity at ep 0)
         self.extra_h8 = GatedConvBlock(128)
         self.extra_h16 = GatedConvBlock(latent_ch)
-        nn.init.zeros_(self.extra_h8.conv2.weight)
-        nn.init.zeros_(self.extra_h8.conv2.bias)
-        nn.init.zeros_(self.extra_h16.conv2.weight)
-        nn.init.zeros_(self.extra_h16.conv2.bias)
+        # v4.0 deeper asymmetric encoder + dual-scale H/16 TCM conditional coding (0.00 ms decode cost, zero-init)
+        self.extra_h8_b = GatedConvBlock(128)
+        self.extra_h16_b = GatedConvBlock(latent_ch)
+        self.tcm_enc_h16 = nn.Conv2d(tcm_ch, latent_ch, kernel_size=3, stride=2, padding=1)
+        for blk in (self.extra_h8, self.extra_h16, self.extra_h8_b, self.extra_h16_b):
+            nn.init.zeros_(blk.conv2.weight)
+            nn.init.zeros_(blk.conv2.bias)
+        nn.init.zeros_(self.tcm_enc_h16.weight)
+        nn.init.zeros_(self.tcm_enc_h16.bias)
 
     def forward(self, x_cond: torch.Tensor, f_warp_h8: Optional[torch.Tensor] = None) -> torch.Tensor:
         h = self.net[0](x_cond)
@@ -382,10 +387,13 @@ class AnalysisEncoder(nn.Module):
             h = h + self.tcm_enc_fuse(f_warp_h8)
         for layer in self.net[1:4]:
             h = layer(h)
-        h = self.extra_h8(h)
-        for layer in self.net[4:]:
+        h = self.extra_h8_b(self.extra_h8(h))
+        h = self.net[4](h)
+        if f_warp_h8 is not None:
+            h = h + self.tcm_enc_h16(f_warp_h8)
+        for layer in self.net[5:]:
             h = layer(h)
-        return self.extra_h16(h)
+        return self.extra_h16_b(self.extra_h16(h))
 
 
 class DepthwiseResBlock(nn.Module):
@@ -463,9 +471,18 @@ class CrossBandDetailPredictor(nn.Module):
         self.ps = nn.PixelShuffle(2)
         nn.init.normal_(self.out_proj.weight, mean=0.0, std=0.002)
         nn.init.zeros_(self.out_proj.bias)
+        # v4.0 rich 2-block H/4 residual detail predictor branch (6,540 params = 13 KB FP16, zero-init -> identity at ep 0)
+        self.res_in = nn.Conv2d(base_ch, 32, kernel_size=1)
+        self.res1 = DepthwiseResBlock(32)
+        self.res2 = DepthwiseResBlock(32)
+        self.res_out = nn.Conv2d(32, det_ch * 4, kernel_size=1)
+        nn.init.zeros_(self.res_out.weight)
+        nn.init.zeros_(self.res_out.bias)
 
     def forward(self, b_hat: torch.Tensor) -> torch.Tensor:
-        return self.ps(self.out_proj(self.act(self.dw(b_hat))))
+        base_out = self.out_proj(self.act(self.dw(b_hat)))
+        deep_out = self.res_out(self.res2(self.res1(self.act(self.res_in(b_hat)))))
+        return self.ps(base_out + deep_out)
 
 
 # =====================================================================
@@ -859,15 +876,22 @@ class HyperpriorCodec(nn.Module):
         )
         # v3.0 H/32 spatial residual mixing inside hyperprior synthesis (<0.08 ms @ 4K, zero-init pw -> identity at ep 0)
         self.hs_mid = DepthwiseResBlock(hyper_ch)
+        # v4.0 deeper encoder hyper-analysis (0.00 ms decode) + 2nd H/32 hyperprior synthesis block (zero-init)
+        self.h_a_extra = GatedConvBlock(hyper_ch)
+        self.hs_mid2 = DepthwiseResBlock(hyper_ch)
         nn.init.zeros_(self.hs_mid.pw.weight)
         nn.init.zeros_(self.hs_mid.pw.bias)
+        nn.init.zeros_(self.h_a_extra.conv2.weight)
+        nn.init.zeros_(self.h_a_extra.conv2.bias)
+        nn.init.zeros_(self.hs_mid2.pw.weight)
+        nn.init.zeros_(self.hs_mid2.pw.bias)
 
     def encode(self, r_scaled: torch.Tensor) -> torch.Tensor:
-        return self.h_a(r_scaled)
+        return self.h_a_extra(self.h_a(r_scaled))
 
     def decode(self, z_hat: torch.Tensor) -> torch.Tensor:
         h = self.h_s[2](self.h_s[1](self.h_s[0](z_hat)))
-        h = self.hs_mid(h)
+        h = self.hs_mid2(self.hs_mid(h))
         return self.h_s[4](self.h_s[3](h))
 
 
@@ -895,8 +919,15 @@ class SCCharmContextModel(nn.Module):
         )
         # v2.0 spatial 3x3 mixing of fused hyperprior + temporal context at H/16 (zero-init pw -> identity at ep 0)
         self.prior_spatial = DepthwiseResBlock(psi_ch)
-        nn.init.zeros_(self.prior_spatial.pw.weight)
-        nn.init.zeros_(self.prior_spatial.pw.bias)
+        # v4.0 2nd spatial prior block + per-wavefront spatial context refinement blocks (zero-init pw -> identity at ep 0)
+        self.prior_spatial2 = DepthwiseResBlock(psi_ch)
+        self.wf1_res = DepthwiseResBlock(psi_ch)
+        self.wf2_a_res = DepthwiseResBlock(psi_ch)
+        self.wf2_b_res = DepthwiseResBlock(psi_ch)
+        self.wf3_b_res = DepthwiseResBlock(psi_ch)
+        for blk in (self.prior_spatial, self.prior_spatial2, self.wf1_res, self.wf2_a_res, self.wf2_b_res, self.wf3_b_res):
+            nn.init.zeros_(blk.pw.weight)
+            nn.init.zeros_(blk.pw.bias)
         # Wavefront 1: Slice A Even conditioned on hyperprior `phi` + v3.0 zero-init temporal residual `wf1_temp_head(psi)`
         self.wf1_head = nn.Sequential(
             nn.Conv2d(phi_ch, psi_ch, kernel_size=1),
@@ -970,19 +1001,20 @@ class SCCharmContextModel(nn.Module):
         if temp_ent_ctx is None:
             B, _, H, W = phi.shape
             temp_ent_ctx = torch.zeros((B, 48, H, W), device=phi.device, dtype=phi.dtype)
-        return self.prior_spatial(self.prior_fuse(torch.cat([phi, temp_ent_ctx], dim=1)))
+        return self.prior_spatial2(self.prior_spatial(self.prior_fuse(torch.cat([phi, temp_ent_ctx], dim=1))))
+
+    def _run_wf1_raw(self, phi: torch.Tensor, psi: Optional[torch.Tensor] = None) -> torch.Tensor:
+        raw = self.wf1_head(phi)
+        if psi is not None:
+            h_t = self.wf1_res(self.wf1_temp_head[1](self.wf1_temp_head[0](psi)))
+            raw = raw + self.wf1_temp_head[2](h_t)
+        return raw
 
     def predict_wf1(self, phi: torch.Tensor, psi: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
-        raw = self.wf1_head(phi)
-        if psi is not None:
-            raw = raw + self.wf1_temp_head(psi)
-        return self._split_params(raw)
+        return self._split_params(self._run_wf1_raw(phi, psi))
 
     def predict_wf1_idx(self, phi: torch.Tensor, psi: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
-        raw = self.wf1_head(phi)
-        if psi is not None:
-            raw = raw + self.wf1_temp_head(psi)
-        mu, log_s = raw.chunk(2, dim=1)
+        mu, log_s = self._run_wf1_raw(phi, psi).chunk(2, dim=1)
         return mu, log_sigmas_to_scale_indices_torch(log_s)
 
     def _get_eval_wf2_fused(self, device: torch.device, dtype: torch.dtype):
@@ -1044,20 +1076,24 @@ class SCCharmContextModel(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         ctx_a = self.spatial_a(r_a_even_masked)
         ctx_b1 = self.cross_b1(r_a_even_masked)
-        mu_a2, sig_a2 = self._split_params(self.wf2_a_head(torch.cat([psi, ctx_a], dim=1)))
-        mu_b1, sig_b1 = self._split_params(self.wf2_b_head(torch.cat([psi, ctx_b1], dim=1)))
+        h_a = self.wf2_a_res(self.wf2_a_head[1](self.wf2_a_head[0](torch.cat([psi, ctx_a], dim=1))))
+        h_b = self.wf2_b_res(self.wf2_b_head[1](self.wf2_b_head[0](torch.cat([psi, ctx_b1], dim=1))))
+        mu_a2, sig_a2 = self._split_params(self.wf2_a_head[2](h_a))
+        mu_b1, sig_b1 = self._split_params(self.wf2_b_head[2](h_b))
         return mu_a2, sig_a2, mu_b1, sig_b1
 
     def predict_wf2_idx(
         self, r_a_even_masked: torch.Tensor, psi: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hc = self.half_ch
+        psi_ch = self.psi_ch
         w_dw, w_pw, b_pw, w_h0, b_h0, w_h2, b_h2 = self._get_eval_wf2_fused(
             r_a_even_masked.device, r_a_even_masked.dtype
         )
         h_dw = F.conv2d(r_a_even_masked, w_dw, padding=2, groups=hc)
         ctx_ab = F.conv2d(h_dw, w_pw, b_pw)
         h0 = F.gelu(F.conv2d(torch.cat([psi, ctx_ab], dim=1), w_h0, b_h0))
+        h0 = torch.cat([self.wf2_a_res(h0[:, :psi_ch]), self.wf2_b_res(h0[:, psi_ch:])], dim=1)
         out = F.conv2d(h0, w_h2, b_h2)
         return out[:, 0:hc], out[:, hc : 2 * hc], log_sigmas_to_scale_indices_torch(out[:, 2 * hc :])
 
@@ -1066,7 +1102,8 @@ class SCCharmContextModel(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         ctx_b_sp = self.spatial_b(r_b_even_masked)
         ctx_b_ch = self.cross_b2(r_a_full)
-        return self._split_params(self.wf3_b_head(torch.cat([psi, ctx_b_sp, ctx_b_ch], dim=1)))
+        h3 = self.wf3_b_res(self.wf3_b_head[1](self.wf3_b_head[0](torch.cat([psi, ctx_b_sp, ctx_b_ch], dim=1))))
+        return self._split_params(self.wf3_b_head[2](h3))
 
     def _get_eval_wf3_fused(self, device: torch.device, dtype: torch.dtype):
         ver_key = (
@@ -1102,7 +1139,8 @@ class SCCharmContextModel(nn.Module):
         w_dw, w_pw, b_pw = self._get_eval_wf3_fused(r_a_full.device, r_a_full.dtype)
         h_dw = F.conv2d(torch.cat([r_b_even_masked, r_a_full], dim=1), w_dw, padding=2, groups=2 * hc)
         ctx_b = F.conv2d(h_dw, w_pw, b_pw)
-        mu, log_s = self.wf3_b_head(torch.cat([psi, ctx_b], dim=1)).chunk(2, dim=1)
+        h3 = self.wf3_b_res(self.wf3_b_head[1](self.wf3_b_head[0](torch.cat([psi, ctx_b], dim=1))))
+        mu, log_s = self.wf3_b_head[2](h3).chunk(2, dim=1)
         return mu, log_sigmas_to_scale_indices_torch(log_s)
 
 

@@ -2197,6 +2197,33 @@ export function runCrossBandDetailPredictorCpu(bHat, padH, padW, clientWeights) 
       clientWeights["detail_predictor.out_proj.bias"].data,
       0
     );
+    if (clientWeights["detail_predictor.res_in.weight"]) {
+      let r = conv1x1(
+        bHat, 12, 32, h4, w4,
+        clientWeights["detail_predictor.res_in.weight"].data,
+        clientWeights["detail_predictor.res_in.bias"].data,
+        1
+      );
+      r = resBlockCpu(
+        r, 32, h4, w4,
+        clientWeights["detail_predictor.res1.dw.weight"].data,
+        clientWeights["detail_predictor.res1.pw.weight"].data,
+        clientWeights["detail_predictor.res1.pw.bias"].data
+      );
+      r = resBlockCpu(
+        r, 32, h4, w4,
+        clientWeights["detail_predictor.res2.dw.weight"].data,
+        clientWeights["detail_predictor.res2.pw.weight"].data,
+        clientWeights["detail_predictor.res2.pw.bias"].data
+      );
+      const rOut = conv1x1(
+        r, 32, 12, h4, w4,
+        clientWeights["detail_predictor.res_out.weight"].data,
+        clientWeights["detail_predictor.res_out.bias"].data,
+        0
+      );
+      for (let i = 0; i < dUp.length; i++) dUp[i] += rOut[i];
+    }
     return pixelShuffle2x(dUp, 3, h4, w4);
   }
   if (!clientWeights["detail_predictor.in_proj.weight"]) return null;
@@ -2315,6 +2342,14 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
       clientWeights["hyper.hs_mid.pw.bias"].data
     );
   }
+  if (clientWeights["hyper.hs_mid2.dw.weight"]) {
+    h = resBlockCpu(
+      h, 64, zH * 2, zW * 2,
+      clientWeights["hyper.hs_mid2.dw.weight"].data,
+      clientWeights["hyper.hs_mid2.pw.weight"].data,
+      clientWeights["hyper.hs_mid2.pw.bias"].data
+    );
+  }
   let phi = conv3x3Dense(
     h, 64, 144 * 4, zH * 2, zW * 2,
     clientWeights["hyper.h_s.3.weight"].data,
@@ -2342,6 +2377,14 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
       clientWeights["context.prior_spatial.pw.bias"].data
     );
   }
+  if (clientWeights["context.prior_spatial2.dw.weight"]) {
+    psi = resBlockCpu(
+      psi, 128, yH, yW,
+      clientWeights["context.prior_spatial2.dw.weight"].data,
+      clientWeights["context.prior_spatial2.pw.weight"].data,
+      clientWeights["context.prior_spatial2.pw.bias"].data
+    );
+  }
 
   // 3. 3-Wavefront SC-ChARM Spatial-Channel Context & Fused Checkerboard rANS
   const anchorDv = new DataView(parsed.segAnchor.buffer, parsed.segAnchor.byteOffset, parsed.segAnchor.byteLength);
@@ -2366,12 +2409,20 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
     0
   );
   if (clientWeights["context.wf1_temp_head.0.weight"]) {
-    const wf1TH = conv1x1(
+    let wf1TH = conv1x1(
       psi, 128, 128, yH, yW,
       clientWeights["context.wf1_temp_head.0.weight"].data,
       clientWeights["context.wf1_temp_head.0.bias"].data,
       1
     );
+    if (clientWeights["context.wf1_res.dw.weight"]) {
+      wf1TH = resBlockCpu(
+        wf1TH, 128, yH, yW,
+        clientWeights["context.wf1_res.dw.weight"].data,
+        clientWeights["context.wf1_res.pw.weight"].data,
+        clientWeights["context.wf1_res.pw.bias"].data
+      );
+    }
     const wf1TRaw = conv1x1(
       wf1TH, 128, 96, yH, yW,
       clientWeights["context.wf1_temp_head.2.weight"].data,
@@ -2417,12 +2468,20 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   );
 
   const inWf2A = concatFloat32(psi, ctxA);
-  const hWf2A = conv1x1(
+  let hWf2A = conv1x1(
     inWf2A, 224, 128, yH, yW,
     clientWeights["context.wf2_a_head.0.weight"].data,
     clientWeights["context.wf2_a_head.0.bias"].data,
     1
   );
+  if (clientWeights["context.wf2_a_res.dw.weight"]) {
+    hWf2A = resBlockCpu(
+      hWf2A, 128, yH, yW,
+      clientWeights["context.wf2_a_res.dw.weight"].data,
+      clientWeights["context.wf2_a_res.pw.weight"].data,
+      clientWeights["context.wf2_a_res.pw.bias"].data
+    );
+  }
   const rawWf2A = conv1x1(
     hWf2A, 128, 96, yH, yW,
     clientWeights["context.wf2_a_head.2.weight"].data,
@@ -2432,12 +2491,20 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   const { mu: muA2, sidx: sidxA2 } = splitMuAndSigma(rawWf2A, hc, yHw);
 
   const inWf2B = concatFloat32(psi, ctxB1);
-  const hWf2B = conv1x1(
+  let hWf2B = conv1x1(
     inWf2B, 224, 128, yH, yW,
     clientWeights["context.wf2_b_head.0.weight"].data,
     clientWeights["context.wf2_b_head.0.bias"].data,
     1
   );
+  if (clientWeights["context.wf2_b_res.dw.weight"]) {
+    hWf2B = resBlockCpu(
+      hWf2B, 128, yH, yW,
+      clientWeights["context.wf2_b_res.dw.weight"].data,
+      clientWeights["context.wf2_b_res.pw.weight"].data,
+      clientWeights["context.wf2_b_res.pw.bias"].data
+    );
+  }
   const rawWf2B = conv1x1(
     hWf2B, 128, 96, yH, yW,
     clientWeights["context.wf2_b_head.2.weight"].data,
@@ -2487,12 +2554,20 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
   );
 
   const inWf3 = concatFloat32(psi, ctxBSp, ctxBCh);
-  const hWf3 = conv1x1(
+  let hWf3 = conv1x1(
     inWf3, 320, 128, yH, yW,
     clientWeights["context.wf3_b_head.0.weight"].data,
     clientWeights["context.wf3_b_head.0.bias"].data,
     1
   );
+  if (clientWeights["context.wf3_b_res.dw.weight"]) {
+    hWf3 = resBlockCpu(
+      hWf3, 128, yH, yW,
+      clientWeights["context.wf3_b_res.dw.weight"].data,
+      clientWeights["context.wf3_b_res.pw.weight"].data,
+      clientWeights["context.wf3_b_res.pw.bias"].data
+    );
+  }
   const rawWf3 = conv1x1(
     hWf3, 128, 96, yH, yW,
     clientWeights["context.wf3_b_head.2.weight"].data,

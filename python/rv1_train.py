@@ -450,9 +450,15 @@ def main():
             *list(model.motion.tcm_offset_head.parameters()),
             *list(model.decoder.tcm_synth_fuse.parameters()),
             *list(model.context.prior_spatial.parameters()),
+            *list(model.context.prior_spatial2.parameters()),
             *list(model.context.wf1_temp_head.parameters()),
+            *list(model.context.wf1_res.parameters()),
+            *list(model.context.wf2_a_res.parameters()),
+            *list(model.context.wf2_b_res.parameters()),
+            *list(model.context.wf3_b_res.parameters()),
             *list(model.post_fuse.parameters()),
             *list(model.hyper.hs_mid.parameters()),
+            *list(model.hyper.hs_mid2.parameters()),
         ]
         cal_ids = {id(p) for p in cal_params}
         for p in model.parameters():

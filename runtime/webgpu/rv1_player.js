@@ -401,8 +401,8 @@ export class Rv1WebGpuDecoder {
       bufUp2: mkStorage(48 * hw8),
       bufBHat: mkStorage(12 * hw4),
 
-      bufDetF: mkStorage(24 * hw4),
-      bufDetTmp: mkStorage(24 * hw4),
+      bufDetF: mkStorage(32 * hw4),
+      bufDetTmp: mkStorage(32 * hw4),
       bufDetUp: mkStorage(12 * hw4),
       bufDBasePred3: mkStorage(3 * hw2),
       bufQWireF32: mkStorage(3 * hw2, GPUBufferUsage.COPY_DST),
@@ -792,6 +792,9 @@ export class Rv1WebGpuDecoder {
     if (w["hyper.hs_mid.dw.weight"]) {
       addResBlock(sub1, ws.bufHyperH32, ws.bufHyperUp1, "hyper.hs_mid", vW, vH, 64);
     }
+    if (w["hyper.hs_mid2.dw.weight"]) {
+      addResBlock(sub1, ws.bufHyperH32, ws.bufHyperUp1, "hyper.hs_mid2", vW, vH, 64);
+    }
     addConv3x3(sub1, ws.bufHyperH32, "hyper.h_s.3.weight", "hyper.h_s.3.bias", ws.bufHyperUp2, vW, vH, 64, 576, 1, 0);
     addPs2x(sub1, ws.bufHyperUp2, ws.bufPhi, vW, vH, 144, 0, null, 0);
 
@@ -990,10 +993,16 @@ export class Rv1WebGpuDecoder {
     if (w["context.prior_spatial.dw.weight"]) {
       addResBlock(sub1, ws.bufPsi, ws.bufChH128A, "context.prior_spatial", yW, yH, 128);
     }
+    if (w["context.prior_spatial2.dw.weight"]) {
+      addResBlock(sub1, ws.bufPsi, ws.bufChH128A, "context.prior_spatial2", yW, yH, 128);
+    }
     addPw(sub1, ws.bufPhi, "context.wf1_head.0.weight", "context.wf1_head.0.bias", ws.bufChH128A, yW, yH, 144, 128, 0, 1);
     addPw(sub1, ws.bufChH128A, "context.wf1_head.2.weight", "context.wf1_head.2.bias", ws.bufWf1Raw, yW, yH, 128, 96, 0, 0);
     if (w["context.wf1_temp_head.0.weight"]) {
       addPw(sub1, ws.bufPsi, "context.wf1_temp_head.0.weight", "context.wf1_temp_head.0.bias", ws.bufChH128A, yW, yH, 128, 128, 0, 1);
+      if (w["context.wf1_res.dw.weight"]) {
+        addResBlock(sub1, ws.bufChH128A, ws.bufChH128B, "context.wf1_res", yW, yH, 128);
+      }
       addPw(sub1, ws.bufChH128A, "context.wf1_temp_head.2.weight", "context.wf1_temp_head.2.bias", ws.bufWf1Raw, yW, yH, 128, 96, 1, 0);
     }
     addPackSidx(sub1, ws.bufWf1Raw, null, ws.bufSidx1, hc * yHw, 1);
@@ -1080,9 +1089,15 @@ export class Rv1WebGpuDecoder {
     addPw(sub2, ws.bufDw48B, "context.cross_b1.1.weight", "context.cross_b1.1.bias", ws.bufCtx96B, yW, yH, hc, 96, 0, 0);
 
     addPwCat2(sub2, ws.bufPsi, 128, ws.bufCtx96A, 96, 0, "context.wf2_a_head.0.weight", "context.wf2_a_head.0.bias", ws.bufChH128A, yW, yH, 128, 1);
+    if (w["context.wf2_a_res.dw.weight"]) {
+      addResBlock(sub2, ws.bufChH128A, ws.bufChH128B, "context.wf2_a_res", yW, yH, 128);
+    }
     addPw(sub2, ws.bufChH128A, "context.wf2_a_head.2.weight", "context.wf2_a_head.2.bias", ws.bufWf2ARaw, yW, yH, 128, 96, 0, 0);
 
     addPwCat2(sub2, ws.bufPsi, 128, ws.bufCtx96B, 96, 0, "context.wf2_b_head.0.weight", "context.wf2_b_head.0.bias", ws.bufChH128B, yW, yH, 128, 1);
+    if (w["context.wf2_b_res.dw.weight"]) {
+      addResBlock(sub2, ws.bufChH128B, ws.bufChH128A, "context.wf2_b_res", yW, yH, 128);
+    }
     addPw(sub2, ws.bufChH128B, "context.wf2_b_head.2.weight", "context.wf2_b_head.2.bias", ws.bufWf2BRaw, yW, yH, 128, 96, 0, 0);
 
     addPackSidx(sub2, ws.bufWf2ARaw, ws.bufWf2BRaw, ws.bufSidx2, hc * yHw, 2);
@@ -1162,6 +1177,9 @@ export class Rv1WebGpuDecoder {
       "context.wf3_b_head.0.weight", "context.wf3_b_head.0.bias",
       ws.bufChH128A, yW, yH, 128, 1
     );
+    if (w["context.wf3_b_res.dw.weight"]) {
+      addResBlock(sub3, ws.bufChH128A, ws.bufChH128B, "context.wf3_b_res", yW, yH, 128);
+    }
     addPw(sub3, ws.bufChH128A, "context.wf3_b_head.2.weight", "context.wf3_b_head.2.bias", ws.bufWf3Raw, yW, yH, 128, 96, 0, 0);
     addPackSidx(sub3, ws.bufWf3Raw, null, ws.bufSidx3, hc * yHw, 1);
 
@@ -1266,9 +1284,15 @@ export class Rv1WebGpuDecoder {
 
     if (runDetailPrior) {
       if (w["detail_predictor.dw.weight"]) {
-        // v1.7 lean 3-kernel CrossBandDetailPredictor (276 params)
+        // v1.7 lean 3-kernel + v4.0 2-block 32-ch H/4 residual CrossBandDetailPredictor
         addDw3x3Gelu(sub4A, ws.bufBHat, "detail_predictor.dw.weight", ws.bufDetF, w4, h4, 12);
         addPw(sub4A, ws.bufDetF, "detail_predictor.out_proj.weight", "detail_predictor.out_proj.bias", ws.bufDetUp, w4, h4, 12, 12, 0, 0);
+        if (w["detail_predictor.res_in.weight"]) {
+          addPw(sub4A, ws.bufBHat, "detail_predictor.res_in.weight", "detail_predictor.res_in.bias", ws.bufDetF, w4, h4, 12, 32, 0, 1);
+          addResBlock(sub4A, ws.bufDetF, ws.bufDetTmp, "detail_predictor.res1", w4, h4, 32);
+          addResBlock(sub4A, ws.bufDetF, ws.bufDetTmp, "detail_predictor.res2", w4, h4, 32);
+          addPw(sub4A, ws.bufDetF, "detail_predictor.res_out.weight", "detail_predictor.res_out.bias", ws.bufDetUp, w4, h4, 32, 12, 1, 0);
+        }
         addPs2x(sub4A, ws.bufDetUp, ws.bufDBasePred3, w4, h4, 3, 0, null, 0);
       } else {
         addPw(sub4A, ws.bufBHat, "detail_predictor.in_proj.weight", "detail_predictor.in_proj.bias", ws.bufDetF, w4, h4, 12, 24, 0, 1);
