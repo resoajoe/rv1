@@ -500,11 +500,7 @@ export function getGopReference(frameIdx, gopSize = 32) {
   const gs = validateGopSize(gopSize);
   const localIdx = frameIdx % gs;
   if (localIdx === 0) return null;
-  if (localIdx % 16 === 0) return Math.max(0, localIdx - 16);
-  if (localIdx % 8 === 0) return localIdx - 8;
-  if (localIdx % 8 === 4) return localIdx - 4;
-  if (localIdx % 4 === 2) return localIdx - 2;
-  if (localIdx % 32 === 31) return localIdx - 3;
+  // v3.0 strictly causal Low-Delay P (LDP) dt=1 reference graph (<= 1 DPB slot)
   return localIdx - 1;
 }
 
@@ -2311,6 +2307,14 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
     clientWeights["hyper.h_s.0.bias"].data
   );
   h = leakyReluInplace(pixelShuffle2x(h, 64, zH, zW), 0.2);
+  if (clientWeights["hyper.hs_mid.dw.weight"]) {
+    h = resBlockCpu(
+      h, 64, zH * 2, zW * 2,
+      clientWeights["hyper.hs_mid.dw.weight"].data,
+      clientWeights["hyper.hs_mid.pw.weight"].data,
+      clientWeights["hyper.hs_mid.pw.bias"].data
+    );
+  }
   let phi = conv3x3Dense(
     h, 64, 144 * 4, zH * 2, zW * 2,
     clientWeights["hyper.h_s.3.weight"].data,
@@ -2361,6 +2365,21 @@ export function decodeRv1EntropyAndStc(uint8Nal, clientWeights, options = {}) {
     clientWeights["context.wf1_head.2.bias"].data,
     0
   );
+  if (clientWeights["context.wf1_temp_head.0.weight"]) {
+    const wf1TH = conv1x1(
+      psi, 128, 128, yH, yW,
+      clientWeights["context.wf1_temp_head.0.weight"].data,
+      clientWeights["context.wf1_temp_head.0.bias"].data,
+      1
+    );
+    const wf1TRaw = conv1x1(
+      wf1TH, 128, 96, yH, yW,
+      clientWeights["context.wf1_temp_head.2.weight"].data,
+      clientWeights["context.wf1_temp_head.2.bias"].data,
+      0
+    );
+    for (let i = 0; i < wf1Raw.length; i++) wf1Raw[i] += wf1TRaw[i];
+  }
   const { mu: muA1, sidx: sidxWf1 } = splitMuAndSigma(wf1Raw, hc, yHw);
   if (wasm) {
     wasm.ransDecodeCheckerboardFloat32(wf1Bytes, sidxWf1, hc, yH, yW, 0, signKey, frameNonceBig, rBar96, 0);
@@ -2728,10 +2747,28 @@ export function synthesizeAndReconstructCpu(
   const h4 = padH >> 2;
   const w4 = padW >> 2;
   const hw4 = h4 * w4;
-  if (extra.bPred) {
-    for (let i = 0; i < bHat.length; i++) bHat[i] += extra.bPred[i];
-  } else {
-    for (let i = 0; i < hw4; i++) bHat[i] += 0.5; // I-frame neutral_base_prior on LL2_Y
+  const bPredUsed = extra.bPred ? extra.bPred : (() => {
+    const np = new Float32Array(12 * hw4);
+    np.fill(0.5, 0, hw4);
+    return np;
+  })();
+  for (let i = 0; i < bHat.length; i++) bHat[i] += bPredUsed[i];
+  if (clientWeights["post_fuse.0.weight"]) {
+    const pfIn = concatFloat32(bHat, bPredUsed);
+    const pf0 = conv1x1(
+      pfIn, 24, 16, h4, w4,
+      clientWeights["post_fuse.0.weight"].data,
+      clientWeights["post_fuse.0.bias"].data,
+      1
+    );
+    const pf1 = depthwiseConv(pf0, 16, h4, w4, 3, clientWeights["post_fuse.2.weight"].data, true);
+    const pf2 = conv1x1(
+      pf1, 16, 12, h4, w4,
+      clientWeights["post_fuse.4.weight"].data,
+      clientWeights["post_fuse.4.bias"].data,
+      0
+    );
+    for (let i = 0; i < bHat.length; i++) bHat[i] += pf2[i];
   }
 
   const ll1 = invLift1LevelCpu(

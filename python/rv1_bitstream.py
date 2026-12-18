@@ -404,8 +404,8 @@ def encode_frame_to_nal(
     r_b = r_scaled[:, hc:]
     even_mask, odd_mask = codec.context.get_checkerboard_mask(r_a.shape, device, dtype)
 
-    # Wavefront 1: Slice A Even (conditioned on phi)
-    mu_a1, sidx_wf1_t = codec.context.predict_wf1_idx(phi)
+    # Wavefront 1: Slice A Even (v3.0 conditioned on phi + full temporal-spatial psi!)
+    mu_a1, sidx_wf1_t = codec.context.predict_wf1_idx(phi, psi)
     if use_rdoq:
         rbar_a1 = rdoq_gaussian_quantize(
             r_a - mu_a1, scale_indices_to_sigmas_torch(sidx_wf1_t), g_dec[:, :hc], q_quant, kappa=0.24
@@ -471,7 +471,8 @@ def encode_frame_to_nal(
     dec_out, f_hat_e = codec.decoder.forward_with_tcm(
         r_hat_scaled * g_dec, tcm_ch=codec.motion.tcm_ch, f_warp_h8=f_warp_h8_enc
     )
-    b_hat = b_pred + dec_out
+    b_hat_raw = b_pred + dec_out
+    b_hat = b_hat_raw + codec.post_fuse(torch.cat([b_hat_raw, b_pred], dim=1))
     b_hat_np = b_hat.float().cpu().numpy()[0]
     d_base_pred_np = codec.detail_predictor(b_hat).float().cpu().numpy()[0]  # [3, H/2, W/2]
 
@@ -901,10 +902,8 @@ def decode_nal_to_frame(
     wf2_bytes = seg_anchor[4 + len_wf1 :]
     wf3_bytes = seg_non_anchor
 
-    # Wavefront 1: Read sidx_wf1 to CPU FIRST so MPS FIFO queue doesn't stall behind motion stage-1 + flow!
+    # Wavefront 1 (v3.0): compute psi = fuse_prior(phi, temp_ent_ctx) FIRST so WF1 gets full temporal-spatial context!
     phi = codec.hyper.decode(z_hat)
-    mu_a1, sidx_wf1_t = codec.context.predict_wf1_idx(phi)
-    sidx_wf1 = sidx_wf1_t[0].cpu().numpy()
 
     mot_h16: Optional[torch.Tensor] = None
     y_ref_dev: Optional[torch.Tensor] = None
@@ -916,7 +915,6 @@ def decode_nal_to_frame(
     is_fused_detail_mode = bool(has_detail_stream and (not is_detail_inter) and is_flow_warped_detail)
     flow_f32_t: Optional[torch.Tensor] = None
 
-    # Enqueue motion stage-1 + flow_and_alpha + TCM context + fuse_prior on GPU DURING CPU WF1 rANS!
     if has_motion and v_hat is not None and y_ref_hat is not None:
         y_ref_dev = y_ref_hat if (y_ref_hat.device == device and y_ref_hat.dtype == dtype) else y_ref_hat.to(device=device, dtype=dtype)
         mot_h16, temp_ent_ctx = codec.motion.decode_stage1(v_hat)
@@ -934,6 +932,9 @@ def decode_nal_to_frame(
     else:
         psi = codec.context.fuse_prior(phi, None)
         b_pred = codec.motion.neutral_base_prior(b_shape, device, dtype)
+
+    mu_a1, sidx_wf1_t = codec.context.predict_wf1_idx(phi, psi)
+    sidx_wf1 = sidx_wf1_t[0].cpu().numpy()
     _commit_gpu()
 
     rans_decode_checkerboard_idx_mt(
@@ -994,7 +995,8 @@ def decode_nal_to_frame(
     else:
         dec_out = codec.decoder(r_hat_unscaled, f_warp_h8=f_warp_h8)
         f_hat_t = None
-    b_hat = b_pred + dec_out
+    b_hat_raw = b_pred + dec_out
+    b_hat = b_hat_raw + codec.post_fuse(torch.cat([b_hat_raw, b_pred], dim=1))
     d_base_t: Optional[torch.Tensor] = None
     d_base_pred_np: Optional[np.ndarray] = None
     b_hat_np: Optional[np.ndarray] = None
@@ -1390,9 +1392,15 @@ def strip_container_detail_sfu(stream_bytes: bytes, leaf_only: bool = False) -> 
 
     parsed = unpack_rv1_container(stream_bytes)
     gop_sz = parsed["gop_size"]
+    referenced_keys = {
+        (fr["gop_id"], fr["ref_idx"])
+        for fr in parsed["frames"]
+        if fr["frame_type"] != FRAME_INTRA
+    }
     out_nals: List[bytes] = []
     for f in parsed["frames"]:
-        if leaf_only and is_gop_reference_frame(f["frame_idx"], gop_size=gop_sz):
+        is_ref = (f["gop_id"], f["frame_idx"] % gop_sz) in referenced_keys
+        if leaf_only and is_ref:
             out_nals.append(f["nal_bytes"])
         else:
             out_nals.append(strip_detail_layer_sfu(f["nal_bytes"]))

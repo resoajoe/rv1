@@ -422,6 +422,19 @@ def main():
                     for i in range(4)
                 ]
                 print(f"    [percept] ep {ep+1:02d}/{args.epochs_perceptual} | " + " | ".join(msg_parts), flush=True)
+        # Save post-Phase-2b snapshot so MS-SSIM weights are preserved even if Phase 3 is interrupted
+        torch.save(
+            {
+                "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                "schedule": DEFAULT_RD_SCHEDULE,
+                "unified_v17": True,
+                "unified_v16": True,
+                "unified_v15": True,
+                "phase": "post_phase2b",
+            },
+            os.path.join(args.out_dir, "rv1_v17_unified.pt"),
+        )
+        print("  [Checkpoint] Saved post-Phase-2b snapshot -> rv1_v17_unified.pt", flush=True)
 
     # Phase 3: Gain-Bank + Detail-Prior + TCM Fine Calibration
     if args.epochs_gain_cal > 0:
@@ -437,6 +450,9 @@ def main():
             *list(model.motion.tcm_offset_head.parameters()),
             *list(model.decoder.tcm_synth_fuse.parameters()),
             *list(model.context.prior_spatial.parameters()),
+            *list(model.context.wf1_temp_head.parameters()),
+            *list(model.post_fuse.parameters()),
+            *list(model.hyper.hs_mid.parameters()),
         ]
         cal_ids = {id(p) for p in cal_params}
         for p in model.parameters():

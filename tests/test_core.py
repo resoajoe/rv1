@@ -88,9 +88,7 @@ class TestRV1Core(unittest.TestCase):
                 self.assertIsNone(ref)
             else:
                 self.assertIsNotNone(ref)
-                self.assertLess(ref, t)  # Strictly zero-reordering low-delay causal
-            hops = compute_gop_hop_depth(t, gop_size=32)
-            self.assertLessEqual(hops, 4, f"Frame {t} exceeded 4 hops: {hops}")
+                self.assertEqual(ref, t - 1)  # v3.0 strictly causal dt=1 Low-Delay P (zero reordering delay)
 
     def test_measure_preserving_pqc_selective_cipher(self):
         rng = np.random.default_rng(123)
