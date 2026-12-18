@@ -398,69 +398,76 @@ def encode_frame_to_nal(
     phi = codec.hyper.decode(z_hat)
     psi = codec.context.fuse_prior(phi, temp_ent_ctx)
 
-    # 5. 3-Wavefront SC-ChARM Spatial-Channel RDOQ & Fused 8-Stripe rANS
-    hc = codec.latent_ch // 2
-    r_a = r_scaled[:, :hc]
-    r_b = r_scaled[:, hc:]
-    even_mask, odd_mask = codec.context.get_checkerboard_mask(r_a.shape, device, dtype)
+    # 5. v4.0 5-Wavefront 4-Group SC-ChARM-4G Spatial-Channel RDOQ & Fused 8-Stripe rANS
+    gc = codec.latent_ch // 4
+    g0, g1, g2, g3 = r_scaled.chunk(4, dim=1)
+    even_mask, odd_mask = codec.context.get_checkerboard_mask(g0.shape, device, dtype)
 
-    # Wavefront 1: Slice A Even (v3.0 conditioned on phi + full temporal-spatial psi!)
-    mu_a1, sidx_wf1_t = codec.context.predict_wf1_idx(phi, psi)
-    if use_rdoq:
-        rbar_a1 = rdoq_gaussian_quantize(
-            r_a - mu_a1, scale_indices_to_sigmas_torch(sidx_wf1_t), g_dec[:, :hc], q_quant, kappa=0.24
-        )
-    else:
-        rbar_a1 = torch.round((r_a - mu_a1).float())
-    ra_even_masked = (rbar_a1.to(dtype) + mu_a1) * even_mask
+    def _q_wf(diff: torch.Tensor, sidx_t: torch.Tensor, g_slice: torch.Tensor) -> torch.Tensor:
+        if use_rdoq:
+            return rdoq_gaussian_quantize(diff, scale_indices_to_sigmas_torch(sidx_t), g_slice, q_quant, kappa=0.24)
+        return torch.round(diff.float())
 
-    # Wavefront 2: Slice A Odd + Slice B Even
-    mu_a2, mu_b1, sidx_wf2_t = codec.context.predict_wf2_idx(ra_even_masked, psi)
-    if use_rdoq:
-        rbar_a2 = rdoq_gaussian_quantize(
-            r_a - mu_a2, scale_indices_to_sigmas_torch(sidx_wf2_t[:, :hc]), g_dec[:, :hc], q_quant, kappa=0.24
-        )
-        rbar_b1 = rdoq_gaussian_quantize(
-            r_b - mu_b1, scale_indices_to_sigmas_torch(sidx_wf2_t[:, hc:]), g_dec[:, hc:], q_quant, kappa=0.24
-        )
-    else:
-        rbar_a2 = torch.round((r_a - mu_a2).float())
-        rbar_b1 = torch.round((r_b - mu_b1).float())
-    ra_full_hat = ra_even_masked + (rbar_a2.to(dtype) + mu_a2) * odd_mask
-    rb_even_masked = (rbar_b1.to(dtype) + mu_b1) * even_mask
+    # WF1 (12.5%): G0_even
+    mu0e, sidx_wf1_t = codec.context.predict_wf1_idx(phi, psi)
+    rb0e = _q_wf(g0 - mu0e, sidx_wf1_t, g_dec[:, 0:gc])
+    g0_even = (rb0e.to(dtype) + mu0e) * even_mask
 
-    # Wavefront 3: Slice B Odd
-    mu_b2, sidx_wf3_t = codec.context.predict_wf3_idx(ra_full_hat, rb_even_masked, psi)
-    if use_rdoq:
-        rbar_b2 = rdoq_gaussian_quantize(
-            r_b - mu_b2, scale_indices_to_sigmas_torch(sidx_wf3_t), g_dec[:, hc:], q_quant, kappa=0.24
-        )
-    else:
-        rbar_b2 = torch.round((r_b - mu_b2).float())
-    rb_full_hat = rb_even_masked + (rbar_b2.to(dtype) + mu_b2) * odd_mask
+    # WF2 (25%): G0_odd + G1_even
+    mu0o, mu1e, sidx_wf2_t = codec.context.predict_wf2_idx(g0_even, psi)
+    rb0o = _q_wf(g0 - mu0o, sidx_wf2_t[:, :gc], g_dec[:, 0:gc])
+    rb1e = _q_wf(g1 - mu1e, sidx_wf2_t[:, gc:], g_dec[:, gc : 2 * gc])
+    g0_full = g0_even + (rb0o.to(dtype) + mu0o) * odd_mask
+    g1_even = (rb1e.to(dtype) + mu1e) * even_mask
+    ch_acc = codec.context.ch_proj0(g0_full)
 
-    r_hat_scaled = torch.cat([ra_full_hat, rb_full_hat], dim=1)
+    # WF3 (25%): G1_odd + G2_even
+    mu1o, mu2e, sidx_wf3_t = codec.context.predict_wf3_idx(g1_even, ch_acc, psi)
+    rb1o = _q_wf(g1 - mu1o, sidx_wf3_t[:, :gc], g_dec[:, gc : 2 * gc])
+    rb2e = _q_wf(g2 - mu2e, sidx_wf3_t[:, gc:], g_dec[:, 2 * gc : 3 * gc])
+    g1_full = g1_even + (rb1o.to(dtype) + mu1o) * odd_mask
+    g2_even = (rb2e.to(dtype) + mu2e) * even_mask
+    ch_acc = ch_acc + codec.context.ch_proj1(g1_full)
 
-    rbar_a_full = (rbar_a1 * even_mask.float() + rbar_a2 * odd_mask.float()).to(torch.int32).cpu().numpy()[0]
-    rbar_b_full = (rbar_b1 * even_mask.float() + rbar_b2 * odd_mask.float()).to(torch.int32).cpu().numpy()[0]
-    rbar_96 = np.concatenate([rbar_a_full, rbar_b_full], axis=0)
+    # WF4 (25%): G2_odd + G3_even
+    mu2o, mu3e, sidx_wf4_t = codec.context.predict_wf4_idx(g2_even, ch_acc, psi)
+    rb2o = _q_wf(g2 - mu2o, sidx_wf4_t[:, :gc], g_dec[:, 2 * gc : 3 * gc])
+    rb3e = _q_wf(g3 - mu3e, sidx_wf4_t[:, gc:], g_dec[:, 3 * gc : 4 * gc])
+    g2_full = g2_even + (rb2o.to(dtype) + mu2o) * odd_mask
+    g3_even = (rb3e.to(dtype) + mu3e) * even_mask
+    ch_acc = ch_acc + codec.context.ch_proj2(g2_full)
 
-    sidx_wf1 = sidx_wf1_t[0].cpu().numpy()
-    sidx_wf2 = sidx_wf2_t[0].cpu().numpy()
-    sidx_wf3 = sidx_wf3_t[0].cpu().numpy()
+    # WF5 (12.5%): G3_odd
+    mu3o, sidx_wf5_t = codec.context.predict_wf5_idx(g3_even, ch_acc, psi)
+    rb3o = _q_wf(g3 - mu3o, sidx_wf5_t, g_dec[:, 3 * gc : 4 * gc])
+    g3_full = g3_even + (rb3o.to(dtype) + mu3o) * odd_mask
+
+    r_hat_scaled = torch.cat([g0_full, g1_full, g2_full, g3_full], dim=1)
+
+    em_f, om_f = even_mask.float(), odd_mask.float()
+    rbar_g0 = (rb0e * em_f + rb0o * om_f).to(torch.int32).cpu().numpy()[0]
+    rbar_g1 = (rb1e * em_f + rb1o * om_f).to(torch.int32).cpu().numpy()[0]
+    rbar_g2 = (rb2e * em_f + rb2o * om_f).to(torch.int32).cpu().numpy()[0]
+    rbar_g3 = (rb3e * em_f + rb3o * om_f).to(torch.int32).cpu().numpy()[0]
 
     wf1_bytes = rans_encode_checkerboard_idx_mt(
-        rbar_a_full, sidx_wf1, 0, num_stripes=8, sign_key=sign_key, frame_nonce=frame_nonce
+        rbar_g0, sidx_wf1_t[0].cpu().numpy(), 0, num_stripes=8, sign_key=sign_key, frame_nonce=frame_nonce
     )
     wf2_bytes = rans_encode_checkerboard_idx_mt(
-        rbar_96, sidx_wf2, 2, num_stripes=8, sign_key=sign_key, frame_nonce=frame_nonce
+        np.concatenate([rbar_g0, rbar_g1], axis=0), sidx_wf2_t[0].cpu().numpy(), 2, num_stripes=8, sign_key=sign_key, frame_nonce=frame_nonce
     )
     wf3_bytes = rans_encode_checkerboard_idx_mt(
-        rbar_b_full, sidx_wf3, 1, num_stripes=8, sign_key=sign_key, frame_nonce=frame_nonce ^ WF3_NONCE_TAG
+        np.concatenate([rbar_g1, rbar_g2], axis=0), sidx_wf3_t[0].cpu().numpy(), 2, num_stripes=8, sign_key=sign_key, frame_nonce=frame_nonce ^ 0x11111111
+    )
+    wf4_bytes = rans_encode_checkerboard_idx_mt(
+        np.concatenate([rbar_g2, rbar_g3], axis=0), sidx_wf4_t[0].cpu().numpy(), 2, num_stripes=8, sign_key=sign_key, frame_nonce=frame_nonce ^ 0x22222222
+    )
+    wf5_bytes = rans_encode_checkerboard_idx_mt(
+        rbar_g3, sidx_wf5_t[0].cpu().numpy(), 1, num_stripes=8, sign_key=sign_key, frame_nonce=frame_nonce ^ WF3_NONCE_TAG
     )
 
-    seg_anchor = struct.pack("<I", len(wf1_bytes)) + wf1_bytes + wf2_bytes
-    seg_non_anchor = wf3_bytes
+    seg_anchor = struct.pack("<IIII", len(wf1_bytes), len(wf2_bytes), len(wf3_bytes), len(wf4_bytes)) + wf1_bytes + wf2_bytes + wf3_bytes + wf4_bytes
+    seg_non_anchor = wf5_bytes
 
     frame_digest = _compute_provenance_digest(
         gop_id, frame_idx, ref_idx, orig_w, orig_h, ft_and_q,
@@ -897,12 +904,16 @@ def decode_nal_to_frame(
         if len(rbar_cache) < 8:
             rbar_cache[(y_shape, np_r_dtype)] = r_bar_buf
 
-    len_wf1 = struct.unpack_from("<I", seg_anchor, 0)[0]
-    wf1_bytes = seg_anchor[4 : 4 + len_wf1]
-    wf2_bytes = seg_anchor[4 + len_wf1 :]
-    wf3_bytes = seg_non_anchor
+    gc = codec.latent_ch // 4
+    l1, l2, l3, l4 = struct.unpack_from("<IIII", seg_anchor, 0)
+    p0 = 16
+    wf1_bytes = seg_anchor[p0 : p0 + l1]
+    wf2_bytes = seg_anchor[p0 + l1 : p0 + l1 + l2]
+    wf3_bytes = seg_anchor[p0 + l1 + l2 : p0 + l1 + l2 + l3]
+    wf4_bytes = seg_anchor[p0 + l1 + l2 + l3 : p0 + l1 + l2 + l3 + l4]
+    wf5_bytes = seg_non_anchor
 
-    # Wavefront 1 (v3.0): compute psi = fuse_prior(phi, temp_ent_ctx) FIRST so WF1 gets full temporal-spatial context!
+    # Wavefront 1 (v4.0): compute psi = fuse_prior(phi, temp_ent_ctx) FIRST so WF1 gets full temporal-spatial context!
     phi = codec.hyper.decode(z_hat)
 
     mot_h16: Optional[torch.Tensor] = None
@@ -933,18 +944,15 @@ def decode_nal_to_frame(
         psi = codec.context.fuse_prior(phi, None)
         b_pred = codec.motion.neutral_base_prior(b_shape, device, dtype)
 
-    mu_a1, sidx_wf1_t = codec.context.predict_wf1_idx(phi, psi)
+    # WF1: G0_even (12.5%)
+    mu0e, sidx_wf1_t = codec.context.predict_wf1_idx(phi, psi)
     sidx_wf1 = sidx_wf1_t[0].cpu().numpy()
     _commit_gpu()
+    rans_decode_checkerboard_idx_mt(wf1_bytes, sidx_wf1, 0, r_bar_buf[0:gc], sign_key=sign_key, frame_nonce=frame_nonce)
+    g0_even = (torch.from_numpy(r_bar_buf[0:gc]).unsqueeze(0).to(device=device, dtype=dtype) + mu0e) * even_mask
 
-    rans_decode_checkerboard_idx_mt(
-        wf1_bytes, sidx_wf1, 0, r_bar_buf[:hc], sign_key=sign_key, frame_nonce=frame_nonce
-    )
-    ra1_t = torch.from_numpy(r_bar_buf[:hc]).unsqueeze(0).to(device=device, dtype=dtype)
-    ra_even_masked = (ra1_t + mu_a1) * even_mask
-
-    # Wavefront 2: Read sidx_wf2 FIRST (flow_f32_t is already finished from WF1 overlap!), then overlap warp_and_dwt_base with WF2 rANS!
-    mu_a2, mu_b1, sidx_wf2_t = codec.context.predict_wf2_idx(ra_even_masked, psi)
+    # WF2: G0_odd + G1_even (25%) — overlap warp_and_dwt_base with WF2 rANS!
+    mu0o, mu1e, sidx_wf2_t = codec.context.predict_wf2_idx(g0_even, psi)
     sidx_wf2 = sidx_wf2_t[0].cpu().numpy()
 
     warp_pred_future = None
@@ -963,23 +971,36 @@ def decode_nal_to_frame(
         b_pred, _ = codec.motion.warp_and_dwt_base(y_ref_dev, flow_half, mot_alpha, mot_ctx, f_warp_h8)
         _commit_gpu()
 
-    rans_decode_checkerboard_idx_mt(
-        wf2_bytes, sidx_wf2, 2, r_bar_buf, sign_key=sign_key, frame_nonce=frame_nonce
-    )
-    wf2_t = torch.from_numpy(r_bar_buf).unsqueeze(0).to(device=device, dtype=dtype)
-    ra_full_hat = ra_even_masked + (wf2_t[:, :hc] + mu_a2) * odd_mask
-    rb_even_masked = (wf2_t[:, hc:] + mu_b1) * even_mask
+    rans_decode_checkerboard_idx_mt(wf2_bytes, sidx_wf2, 2, r_bar_buf[0 : 2 * gc], sign_key=sign_key, frame_nonce=frame_nonce)
+    wf2_t = torch.from_numpy(r_bar_buf[0 : 2 * gc]).unsqueeze(0).to(device=device, dtype=dtype)
+    g0_full = g0_even + (wf2_t[:, :gc] + mu0o) * odd_mask
+    g1_even = (wf2_t[:, gc:] + mu1e) * even_mask
+    ch_acc = codec.context.ch_proj0(g0_full)
 
-    # Wavefront 3
-    mu_b2, sidx_wf3_t = codec.context.predict_wf3_idx(ra_full_hat, rb_even_masked, psi)
+    # WF3: G1_odd + G2_even (25%)
+    mu1o, mu2e, sidx_wf3_t = codec.context.predict_wf3_idx(g1_even, ch_acc, psi)
     sidx_wf3 = sidx_wf3_t[0].cpu().numpy()
+    rans_decode_checkerboard_idx_mt(wf3_bytes, sidx_wf3, 2, r_bar_buf[gc : 3 * gc], sign_key=sign_key, frame_nonce=frame_nonce ^ 0x11111111)
+    wf3_t = torch.from_numpy(r_bar_buf[gc : 3 * gc]).unsqueeze(0).to(device=device, dtype=dtype)
+    g1_full = g1_even + (wf3_t[:, :gc] + mu1o) * odd_mask
+    g2_even = (wf3_t[:, gc:] + mu2e) * even_mask
+    ch_acc = ch_acc + codec.context.ch_proj1(g1_full)
 
-    rans_decode_checkerboard_idx_mt(
-        wf3_bytes, sidx_wf3, 1, r_bar_buf[hc:], sign_key=sign_key, frame_nonce=frame_nonce ^ WF3_NONCE_TAG
-    )
-    rb2_t = torch.from_numpy(r_bar_buf[hc:]).unsqueeze(0).to(device=device, dtype=dtype)
-    rb_full_hat = rb_even_masked + (rb2_t + mu_b2) * odd_mask
-    r_hat_unscaled = torch.cat([ra_full_hat, rb_full_hat], dim=1) * g_dec
+    # WF4: G2_odd + G3_even (25%)
+    mu2o, mu3e, sidx_wf4_t = codec.context.predict_wf4_idx(g2_even, ch_acc, psi)
+    sidx_wf4 = sidx_wf4_t[0].cpu().numpy()
+    rans_decode_checkerboard_idx_mt(wf4_bytes, sidx_wf4, 2, r_bar_buf[2 * gc : 4 * gc], sign_key=sign_key, frame_nonce=frame_nonce ^ 0x22222222)
+    wf4_t = torch.from_numpy(r_bar_buf[2 * gc : 4 * gc]).unsqueeze(0).to(device=device, dtype=dtype)
+    g2_full = g2_even + (wf4_t[:, :gc] + mu2o) * odd_mask
+    g3_even = (wf4_t[:, gc:] + mu3e) * even_mask
+    ch_acc = ch_acc + codec.context.ch_proj2(g2_full)
+
+    # WF5: G3_odd (12.5%)
+    mu3o, sidx_wf5_t = codec.context.predict_wf5_idx(g3_even, ch_acc, psi)
+    sidx_wf5 = sidx_wf5_t[0].cpu().numpy()
+    rans_decode_checkerboard_idx_mt(wf5_bytes, sidx_wf5, 1, r_bar_buf[3 * gc : 4 * gc], sign_key=sign_key, frame_nonce=frame_nonce ^ WF3_NONCE_TAG)
+    g3_full = g3_even + (torch.from_numpy(r_bar_buf[3 * gc : 4 * gc]).unsqueeze(0).to(device=device, dtype=dtype) + mu3o) * odd_mask
+    r_hat_unscaled = torch.cat([g0_full, g1_full, g2_full, g3_full], dim=1) * g_dec
     _commit_gpu()
     t_rans_base_ms = (time.perf_counter() - t_rans_base_0) * 1000.0
 

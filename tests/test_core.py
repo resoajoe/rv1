@@ -63,13 +63,13 @@ class TestRV1Core(unittest.TestCase):
         self.assertEqual((x_int - x_int_rec).abs().max().item(), 0)
 
     def test_lightweight_decoder_param_budget(self):
-        dec = LightweightSynthesisDecoder(latent_ch=96, out_ch=12)
+        dec = LightweightSynthesisDecoder(latent_ch=128, out_ch=12, tcm_ch=48)
         n_params = sum(p.numel() for p in dec.parameters())
         print(f"[INFO] LightweightSynthesisDecoder parameters: {n_params:,}")
-        self.assertEqual(n_params, 68_688)
+        self.assertEqual(n_params, 148_752)
         self.assertLess(n_params, 150_000)
 
-        y = torch.randn(1, 96, 4, 4)
+        y = torch.randn(1, 128, 4, 4)
         b_hat = dec(y)
         self.assertEqual(tuple(b_hat.shape), (1, 12, 16, 16))
 
@@ -163,7 +163,7 @@ class TestRV1Core(unittest.TestCase):
     def test_v15_cross_band_detail_predictor_and_rdoq(self):
         det_pred = CrossBandDetailPredictor(base_ch=12, det_ch=3)
         n_det = sum(p.numel() for p in det_pred.parameters())
-        self.assertEqual(n_det, 264)
+        self.assertEqual(n_det, 3500)
         self.assertLess(67_088 + n_det, 150_000)
 
         b_hat = torch.randn(1, 12, 16, 16)
@@ -195,7 +195,7 @@ class TestRV1Core(unittest.TestCase):
         # 2. DCVC-TCM zero-extra-decoder-param feature propagation & Semidefinite Latent RDO
         torch.manual_seed(106)
         codec = ResoaV1Codec().eval()
-        self.assertEqual(sum(p.numel() for p in codec.decoder.parameters()), 68688)
+        self.assertEqual(sum(p.numel() for p in codec.decoder.parameters()), 148752)
 
         # Verify v1.7 GPU-resident 2-level lifting iDWT matches reference LiftingDWT2D.inverse to < 1e-5
         dwt = LiftingDWT2D()
@@ -213,15 +213,15 @@ class TestRV1Core(unittest.TestCase):
         f0 = torch.rand(1, 3, 128, 128)
         f1 = torch.clamp(f0 + 0.03 * torch.randn_like(f0), 0.0, 1.0)
         out0 = codec.forward_frame(f0, ll1_ref_hat=None, q_level=2.0)
-        self.assertEqual(tuple(out0["f_hat"].shape), (1, 24, 16, 16))
+        self.assertEqual(tuple(out0["f_hat"].shape), (1, 48, 16, 16))
         out1 = codec.forward_frame(f1, ll1_ref_hat=out0["ll1_hat"], q_level=2.0, f_ref_hat=out0["f_hat"])
-        self.assertEqual(tuple(out1["f_hat"].shape), (1, 24, 16, 16))
+        self.assertEqual(tuple(out1["f_hat"].shape), (1, 48, 16, 16))
 
         # Semidefinite Latent RDO must never worsen the best iterate and must freeze all model weights
         w_before = codec.decoder.in_proj.weight.detach().clone()
         g_enc, g_dec = codec.get_rate_gains(2.0)
         b_pred = codec.motion.neutral_base_prior((1, 12, 32, 32), f0.device, f0.dtype)
-        r_init = torch.randn(1, 96, 8, 8) * 1.5
+        r_init = torch.randn(1, 128, 8, 8) * 1.5
         z_init = codec.hyper.encode(r_init) - codec.z_mean
         d_gt = torch.randn(1, 3, 64, 64) * 0.05
         r_opt, z_opt = codec.optimize_latents_rdo(

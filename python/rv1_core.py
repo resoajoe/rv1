@@ -352,24 +352,27 @@ class AnalysisEncoder(nn.Module):
     disoccluded/fast-motion regions without doubling misaligned edge energy.
     """
 
-    def __init__(self, in_ch: int = 36, latent_ch: int = 96, tcm_ch: int = 24):
+    def __init__(self, in_ch: int = 36, latent_ch: int = 128, tcm_ch: int = 48):
         super().__init__()
         self.in_ch = in_ch
         self.net = nn.Sequential(
-            nn.Conv2d(in_ch, 128, kernel_size=3, stride=2, padding=1),  # H/8
-            GatedConvBlock(128),
-            GatedConvBlock(128),
-            GatedConvBlock(128),
-            nn.Conv2d(128, latent_ch, kernel_size=3, stride=2, padding=1),  # H/16
+            nn.Conv2d(in_ch, 160, kernel_size=3, stride=2, padding=1),  # H/8
+            GatedConvBlock(160),
+            GatedConvBlock(160),
+            GatedConvBlock(160),
+            nn.Conv2d(160, latent_ch, kernel_size=3, stride=2, padding=1),  # H/16
             GatedConvBlock(latent_ch),
             GatedConvBlock(latent_ch),
         )
-        # v2.0 feature-domain conditional coding: inject warped H/8 TCM features into encoder H/8 stage (zero-init)
-        self.tcm_enc_fuse = nn.Conv2d(tcm_ch, 128, kernel_size=1)
+        # Dual-scale feature-domain conditional coding: inject warped H/8 TCM features at BOTH H/8 and H/16
+        self.tcm_enc_fuse = nn.Conv2d(tcm_ch, 160, kernel_size=1)
+        self.tcm_enc_h16 = nn.Conv2d(tcm_ch, latent_ch, kernel_size=3, stride=2, padding=1)
         nn.init.zeros_(self.tcm_enc_fuse.weight)
         nn.init.zeros_(self.tcm_enc_fuse.bias)
-        # v2.1 asymmetric encoder-only extra capacity (0.00 ms decode cost, zero-init conv2 -> identity at ep 0)
-        self.extra_h8 = GatedConvBlock(128)
+        nn.init.zeros_(self.tcm_enc_h16.weight)
+        nn.init.zeros_(self.tcm_enc_h16.bias)
+        # Asymmetric encoder-only extra capacity (0.00 ms decode cost)
+        self.extra_h8 = GatedConvBlock(160)
         self.extra_h16 = GatedConvBlock(latent_ch)
         nn.init.zeros_(self.extra_h8.conv2.weight)
         nn.init.zeros_(self.extra_h8.conv2.bias)
@@ -383,7 +386,10 @@ class AnalysisEncoder(nn.Module):
         for layer in self.net[1:4]:
             h = layer(h)
         h = self.extra_h8(h)
-        for layer in self.net[4:]:
+        h = self.net[4](h)
+        if f_warp_h8 is not None:
+            h = h + self.tcm_enc_h16(f_warp_h8)
+        for layer in self.net[5:]:
             h = layer(h)
         return self.extra_h16(h)
 
@@ -403,44 +409,44 @@ class DepthwiseResBlock(nn.Module):
 
 class LightweightSynthesisDecoder(nn.Module):
     """
-    v1.7 Orin-30fps Ultra-Lightweight Synthesis Decoder (67,088 params = 134.2 KB FP16; <150k budget).
-    Maps latent [B, 96, H/16, W/16] -> Level-2 DWT residual [B, 12, H/4, W/4] in 2 PixelShuffle(2) stages
-    (2 DepthwiseResBlocks at H/8 instead of 3, cutting H/8 synthesis latency by ~25% on Jetson AGX Orin).
-    Preserves exact 16.0x peak GPU VRAM reduction vs. matched 2-stage PixelSpaceSynthesisDecoder.
+    v4.0 High-Capacity Lightweight Synthesis Decoder (148,752 params = 297.5 KB FP16; <150k budget).
+    Maps 128-ch latent [B, 128, H/16, W/16] -> Level-2 DWT residual [B, 12, H/4, W/4] with 3 H/16 blocks,
+    96-ch H/8 synthesis, and 48-ch H/8 DCVC-TCM temporal feature memory (~11x lower 4K VRAM vs pixel-space).
     """
 
-    def __init__(self, latent_ch: int = 96, out_ch: int = 12, tcm_ch: int = 24):
+    def __init__(self, latent_ch: int = 128, out_ch: int = 12, tcm_ch: int = 48):
         super().__init__()
-        self.in_proj = nn.Conv2d(latent_ch, 96, 1)
+        self.in_proj = nn.Conv2d(latent_ch, 128, 1)
         self.in_act = nn.GELU()
-        self.res1a = DepthwiseResBlock(96)
-        self.res1b = DepthwiseResBlock(96)
-        self.up1 = nn.Conv2d(96, 64 * 4, 1)
+        self.res1a = DepthwiseResBlock(128)
+        self.res1b = DepthwiseResBlock(128)
+        self.res1c = DepthwiseResBlock(128)
+        self.up1 = nn.Conv2d(128, 96 * 4, 1)
         self.ps1 = nn.PixelShuffle(2)  # H/8
 
-        # v2.0 feature-domain conditional synthesis: fuse 4-group warped H/8 TCM features (1,600 params, zero-init)
-        self.tcm_synth_fuse = nn.Conv2d(tcm_ch, 64, kernel_size=1)
+        # Feature-domain conditional synthesis: fuse 4-group warped 48-ch H/8 TCM features
+        self.tcm_synth_fuse = nn.Conv2d(tcm_ch, 96, kernel_size=1)
         nn.init.zeros_(self.tcm_synth_fuse.weight)
         nn.init.zeros_(self.tcm_synth_fuse.bias)
 
-        self.res2a = DepthwiseResBlock(64)
-        self.res2b = DepthwiseResBlock(64)
-        self.up2 = nn.Conv2d(64, out_ch * 4, 1)
+        self.res2a = DepthwiseResBlock(96)
+        self.res2b = DepthwiseResBlock(96)
+        self.up2 = nn.Conv2d(96, out_ch * 4, 1)
         self.ps2 = nn.PixelShuffle(2)  # H/4
         nn.init.normal_(self.up2.weight, mean=0.0, std=0.005)
         nn.init.zeros_(self.up2.bias)
 
     def forward(self, y_hat: torch.Tensor, f_warp_h8: Optional[torch.Tensor] = None) -> torch.Tensor:
-        h = self.ps1(self.up1(self.res1b(self.res1a(self.in_act(self.in_proj(y_hat))))))
+        h = self.ps1(self.up1(self.res1c(self.res1b(self.res1a(self.in_act(self.in_proj(y_hat)))))))
         if f_warp_h8 is not None:
             h = h + self.tcm_synth_fuse(f_warp_h8)
         return self.ps2(self.up2(self.res2b(self.res2a(h))))
 
     def forward_with_tcm(
-        self, y_hat: torch.Tensor, tcm_ch: int = 24, f_warp_h8: Optional[torch.Tensor] = None
+        self, y_hat: torch.Tensor, tcm_ch: int = 48, f_warp_h8: Optional[torch.Tensor] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Emit both Level-2 DWT residual [B, 12, H/4, W/4] and H/8 Markov feature state [B, tcm_ch, H/8, W/8]."""
-        h8 = self.ps1(self.up1(self.res1b(self.res1a(self.in_act(self.in_proj(y_hat))))))
+        h8 = self.ps1(self.up1(self.res1c(self.res1b(self.res1a(self.in_act(self.in_proj(y_hat)))))))
         if f_warp_h8 is not None:
             h8 = h8 + self.tcm_synth_fuse(f_warp_h8)
         f8 = self.res2b(self.res2a(h8))
@@ -449,23 +455,24 @@ class LightweightSynthesisDecoder(nn.Module):
 
 class CrossBandDetailPredictor(nn.Module):
     """
-    v1.7 Orin-30fps Ultra-Lightweight Cross-Band Base-to-Detail Predictor (276 params = 552 B FP16).
+    v4.0 2-Block 32-Ch Cross-Band Base-to-Detail Predictor (3,524 params = 7.0 KB FP16).
     Maps reconstructed Level-2 DWT base subbands `b_hat` [B, 12, H/4, W/4] -> continuous
-    Level-1 luma detail prior `(LH1_Y, HL1_Y, HH1_Y)` [B, 3, H/2, W/2] in 3 fused GPU kernels
-    (depthwise 3x3 + GELU + pointwise 1x1 + PixelShuffle(2); ~3.5x lower H/4 memory bandwidth than v1.6).
+    Level-1 luma detail prior `(LH1_Y, HL1_Y, HH1_Y)` [B, 3, H/2, W/2].
     """
 
     def __init__(self, base_ch: int = 12, det_ch: int = 3):
         super().__init__()
-        self.dw = nn.Conv2d(base_ch, base_ch, kernel_size=3, padding=1, groups=base_ch, bias=False)
+        self.in_proj = nn.Conv2d(base_ch, 32, kernel_size=1)
         self.act = nn.GELU()
-        self.out_proj = nn.Conv2d(base_ch, det_ch * 4, kernel_size=1)
+        self.res1 = DepthwiseResBlock(32)
+        self.res2 = DepthwiseResBlock(32)
+        self.out_proj = nn.Conv2d(32, det_ch * 4, kernel_size=1)
         self.ps = nn.PixelShuffle(2)
         nn.init.normal_(self.out_proj.weight, mean=0.0, std=0.002)
         nn.init.zeros_(self.out_proj.bias)
 
     def forward(self, b_hat: torch.Tensor) -> torch.Tensor:
-        return self.ps(self.out_proj(self.act(self.dw(b_hat))))
+        return self.ps(self.out_proj(self.res2(self.res1(self.act(self.in_proj(b_hat))))))
 
 
 # =====================================================================
@@ -557,7 +564,7 @@ class QuantizedLatentMotionCodec(nn.Module):
       refinement `b_delta`, and an H/16 temporal entropy context tensor `temp_ent_ctx` [B, 48, H/16, W/16].
     """
 
-    def __init__(self, base_ch: int = 12, motion_ch: int = 32, ent_ctx_ch: int = 48, tcm_ch: int = 24):
+    def __init__(self, base_ch: int = 12, motion_ch: int = 32, ent_ctx_ch: int = 48, tcm_ch: int = 48):
         super().__init__()
         self.base_ch = base_ch
         self.ent_ctx_ch = ent_ctx_ch
@@ -839,9 +846,9 @@ class QuantizedLatentMotionCodec(nn.Module):
 # 5. CENTERED HYPERPRIOR & 3-WAVEFRONT SC-ChARM CONTEXT MODEL
 # =====================================================================
 class HyperpriorCodec(nn.Module):
-    """Centered Hyper-analysis h_a and PixelShuffle hyper-synthesis h_s (H/16 <-> H/64)."""
+    """v4.0 Centered Hyper-analysis h_a and PixelShuffle hyper-synthesis h_s (H/16 <-> H/64, 96->192 ch)."""
 
-    def __init__(self, latent_ch: int = 96, hyper_ch: int = 64, out_ch: int = 144):
+    def __init__(self, latent_ch: int = 128, hyper_ch: int = 96, out_ch: int = 192):
         super().__init__()
         self.h_a = nn.Sequential(
             nn.Conv2d(latent_ch, hyper_ch, kernel_size=3, padding=1),
@@ -850,6 +857,9 @@ class HyperpriorCodec(nn.Module):
             nn.LeakyReLU(0.2, inplace=True),
             nn.Conv2d(hyper_ch, hyper_ch, kernel_size=3, stride=2, padding=1),
         )
+        self.h_a_extra = GatedConvBlock(hyper_ch)
+        nn.init.zeros_(self.h_a_extra.conv2.weight)
+        nn.init.zeros_(self.h_a_extra.conv2.bias)
         self.h_s = nn.Sequential(
             nn.Conv2d(hyper_ch, hyper_ch * 4, kernel_size=3, padding=1),
             nn.PixelShuffle(2),
@@ -857,13 +867,12 @@ class HyperpriorCodec(nn.Module):
             nn.Conv2d(hyper_ch, out_ch * 4, kernel_size=3, padding=1),
             nn.PixelShuffle(2),
         )
-        # v3.0 H/32 spatial residual mixing inside hyperprior synthesis (<0.08 ms @ 4K, zero-init pw -> identity at ep 0)
         self.hs_mid = DepthwiseResBlock(hyper_ch)
         nn.init.zeros_(self.hs_mid.pw.weight)
         nn.init.zeros_(self.hs_mid.pw.bias)
 
     def encode(self, r_scaled: torch.Tensor) -> torch.Tensor:
-        return self.h_a(r_scaled)
+        return self.h_a_extra(self.h_a(r_scaled))
 
     def decode(self, z_hat: torch.Tensor) -> torch.Tensor:
         h = self.h_s[2](self.h_s[1](self.h_s[0](z_hat)))
@@ -873,76 +882,84 @@ class HyperpriorCodec(nn.Module):
 
 class SCCharmContextModel(nn.Module):
     """
-    v1.4 3-Wavefront Dual-Slice Spatial-Channel Checkerboard Context Model (SC-ChARM).
-    Splits C=96 into Slice A (48 ch) and Slice B (48 ch):
-      - Wavefront 1 (25%): Slice A Even  <- conditioned on (phi, temp_ent_ctx)
-      - Wavefront 2 (50%): Slice A Odd   <- 5x5 spatial neighbors of Slice A Even + (phi, temp_ent_ctx)
-                           Slice B Even  <- co-located & 3x3 Slice A Even + (phi, temp_ent_ctx)
-                           (Fused into a SINGLE GPU pass and SINGLE C++ 8-stripe rANS decode!)
-      - Wavefront 3 (25%): Slice B Odd   <- full Slice A (even+odd) + 5x5 Slice B Even + (phi, temp_ent_ctx)
+    v4.0 4-Group Staggered 5-Wavefront Spatial-Channel Checkerboard Context Model (SC-ChARM-4G).
+    Splits C=128 into 4 equal groups G0..G3 (32 ch each) with cumulative channel-context summary:
+      - WF1 (12.5%): G0_even               <- (phi, psi)
+      - WF2 (25.0%): G0_odd + G1_even      <- (psi, 5x5 G0_even / 3x3 G0_even)
+      - WF3 (25.0%): G1_odd + G2_even      <- (psi, sp1/cr1e, ch_accum(G0))
+      - WF4 (25.0%): G2_odd + G3_even      <- (psi, sp2/cr2e, ch_accum(G0..G1))
+      - WF5 (12.5%): G3_odd                <- (psi, sp3,      ch_accum(G0..G2))
     """
 
-    def __init__(self, latent_ch: int = 96, phi_ch: int = 144, temp_ctx_ch: int = 48):
+    def __init__(self, latent_ch: int = 128, phi_ch: int = 192, temp_ctx_ch: int = 48):
         super().__init__()
-        assert latent_ch % 2 == 0
+        assert latent_ch % 4 == 0
         self.latent_ch = latent_ch
-        self.half_ch = hc = latent_ch // 2
+        self.group_ch = gc = latent_ch // 4
+        self.half_ch = latent_ch // 2
         self.psi_ch = psi_ch = 128
+        self.ctx_ch = ctx_ch = 64
 
         self.prior_fuse = nn.Sequential(
             nn.Conv2d(phi_ch + temp_ctx_ch, psi_ch, kernel_size=1),
             nn.GELU(),
         )
-        # v2.0 spatial 3x3 mixing of fused hyperprior + temporal context at H/16 (zero-init pw -> identity at ep 0)
         self.prior_spatial = DepthwiseResBlock(psi_ch)
         nn.init.zeros_(self.prior_spatial.pw.weight)
         nn.init.zeros_(self.prior_spatial.pw.bias)
-        # Wavefront 1: Slice A Even conditioned on hyperprior `phi` + v3.0 zero-init temporal residual `wf1_temp_head(psi)`
+
+        # WF1: G0_even (12.5%)
         self.wf1_head = nn.Sequential(
             nn.Conv2d(phi_ch, psi_ch, kernel_size=1),
             nn.GELU(),
-            nn.Conv2d(psi_ch, hc * 2, kernel_size=1),
+            nn.Conv2d(psi_ch, gc * 2, kernel_size=1),
         )
         self.wf1_temp_head = nn.Sequential(
             nn.Conv2d(psi_ch, psi_ch, kernel_size=1),
             nn.GELU(),
-            nn.Conv2d(psi_ch, hc * 2, kernel_size=1),
+            nn.Conv2d(psi_ch, gc * 2, kernel_size=1),
         )
         nn.init.zeros_(self.wf1_temp_head[2].weight)
         nn.init.zeros_(self.wf1_temp_head[2].bias)
-        # Wavefront 2: Slice A Odd (5x5 spatial from r_A_even) & Slice B Even (co-located 3x3 from r_A_even)
-        self.spatial_a = nn.Sequential(
-            nn.Conv2d(hc, hc, kernel_size=5, padding=2, groups=hc, bias=False),
-            nn.Conv2d(hc, hc * 2, kernel_size=1),
-        )
-        self.cross_b1 = nn.Sequential(
-            nn.Conv2d(hc, hc, kernel_size=3, padding=1, groups=hc, bias=False),
-            nn.Conv2d(hc, hc * 2, kernel_size=1),
-        )
-        self.wf2_a_head = nn.Sequential(
-            nn.Conv2d(psi_ch + hc * 2, psi_ch, kernel_size=1),
-            nn.GELU(),
-            nn.Conv2d(psi_ch, hc * 2, kernel_size=1),
-        )
-        self.wf2_b_head = nn.Sequential(
-            nn.Conv2d(psi_ch + hc * 2, psi_ch, kernel_size=1),
-            nn.GELU(),
-            nn.Conv2d(psi_ch, hc * 2, kernel_size=1),
-        )
-        # Wavefront 3: Slice B Odd (5x5 spatial from r_B_even + co-located 3x3 from full r_A)
-        self.spatial_b = nn.Sequential(
-            nn.Conv2d(hc, hc, kernel_size=5, padding=2, groups=hc, bias=False),
-            nn.Conv2d(hc, hc * 2, kernel_size=1),
-        )
-        self.cross_b2 = nn.Sequential(
-            nn.Conv2d(hc, hc, kernel_size=3, padding=1, groups=hc, bias=False),
-            nn.Conv2d(hc, hc * 2, kernel_size=1),
-        )
-        self.wf3_b_head = nn.Sequential(
-            nn.Conv2d(psi_ch + hc * 4, psi_ch, kernel_size=1),
-            nn.GELU(),
-            nn.Conv2d(psi_ch, hc * 2, kernel_size=1),
-        )
+
+        def _mk_dw_pw(k: int) -> nn.Sequential:
+            return nn.Sequential(
+                nn.Conv2d(gc, gc, kernel_size=k, padding=k // 2, groups=gc, bias=False),
+                nn.Conv2d(gc, ctx_ch, kernel_size=1),
+            )
+
+        def _mk_head(in_c: int) -> nn.Sequential:
+            return nn.Sequential(
+                nn.Conv2d(in_c, psi_ch, kernel_size=1),
+                nn.GELU(),
+                nn.Conv2d(psi_ch, gc * 2, kernel_size=1),
+            )
+
+        # Spatial 5x5 on G_k_even for k=0..3
+        self.sp0 = _mk_dw_pw(5)
+        self.sp1 = _mk_dw_pw(5)
+        self.sp2 = _mk_dw_pw(5)
+        self.sp3 = _mk_dw_pw(5)
+
+        # Cross 3x3 on G_k_even -> G_{k+1}_even for k=0..2
+        self.cr0e = _mk_dw_pw(3)
+        self.cr1e = _mk_dw_pw(3)
+        self.cr2e = _mk_dw_pw(3)
+
+        # Cumulative channel-group summaries on G_k_full for k=0..2
+        self.ch_proj0 = _mk_dw_pw(3)
+        self.ch_proj1 = _mk_dw_pw(3)
+        self.ch_proj2 = _mk_dw_pw(3)
+
+        # Wavefront heads WF2..WF5
+        self.wf2_0_head = _mk_head(psi_ch + ctx_ch)
+        self.wf2_1_head = _mk_head(psi_ch + ctx_ch)
+        self.wf3_1_head = _mk_head(psi_ch + ctx_ch * 2)
+        self.wf3_2_head = _mk_head(psi_ch + ctx_ch * 2)
+        self.wf4_2_head = _mk_head(psi_ch + ctx_ch * 2)
+        self.wf4_3_head = _mk_head(psi_ch + ctx_ch * 2)
+        self.wf5_3_head = _mk_head(psi_ch + ctx_ch * 2)
+
         self._mask_cache: Dict[Tuple[int, int, str, torch.dtype], Tuple[torch.Tensor, torch.Tensor]] = {}
 
     def get_checkerboard_mask(
@@ -985,125 +1002,56 @@ class SCCharmContextModel(nn.Module):
         mu, log_s = raw.chunk(2, dim=1)
         return mu, log_sigmas_to_scale_indices_torch(log_s)
 
-    def _get_eval_wf2_fused(self, device: torch.device, dtype: torch.dtype):
-        ver_key = (
-            str(device),
-            dtype,
-            self.spatial_a[0].weight._version,
-            self.spatial_a[1].weight._version,
-            self.cross_b1[0].weight._version,
-            self.cross_b1[1].weight._version,
-            self.wf2_a_head[0].weight._version,
-            self.wf2_a_head[2].weight._version,
-            self.wf2_b_head[0].weight._version,
-            self.wf2_b_head[2].weight._version,
-        )
-        cached = getattr(self, "_wf2_fused_cache", None)
-        if cached is not None and cached[0] == ver_key:
-            return cached[1]
+    def predict_wf2(self, g0_even: torch.Tensor, psi: torch.Tensor):
+        c0 = self.sp0(g0_even)
+        c1 = self.cr0e(g0_even)
+        mu0, s0 = self._split_params(self.wf2_0_head(torch.cat([psi, c0], dim=1)))
+        mu1, s1 = self._split_params(self.wf2_1_head(torch.cat([psi, c1], dim=1)))
+        return mu0, s0, mu1, s1
 
-        hc = self.half_ch
-        psi_ch = self.psi_ch
-        w_sa0 = self.spatial_a[0].weight
-        w_cb0_5x5 = F.pad(self.cross_b1[0].weight, (1, 1, 1, 1))
-        w_dw = torch.stack([w_sa0, w_cb0_5x5], dim=1).reshape(2 * hc, 1, 5, 5).contiguous()
+    def predict_wf2_idx(self, g0_even: torch.Tensor, psi: torch.Tensor):
+        c0 = self.sp0(g0_even)
+        c1 = self.cr0e(g0_even)
+        mu0, ls0 = self.wf2_0_head(torch.cat([psi, c0], dim=1)).chunk(2, dim=1)
+        mu1, ls1 = self.wf2_1_head(torch.cat([psi, c1], dim=1)).chunk(2, dim=1)
+        return mu0, mu1, log_sigmas_to_scale_indices_torch(torch.cat([ls0, ls1], dim=1))
 
-        w_pw = torch.zeros((4 * hc, 2 * hc, 1, 1), device=device, dtype=dtype)
-        w_pw[: 2 * hc, 0::2] = self.spatial_a[1].weight
-        w_pw[2 * hc :, 1::2] = self.cross_b1[1].weight
-        b_pw = torch.cat([self.spatial_a[1].bias, self.cross_b1[1].bias], dim=0).contiguous()
+    def predict_wf3(self, g1_even: torch.Tensor, ch_accum0: torch.Tensor, psi: torch.Tensor):
+        c1 = self.sp1(g1_even)
+        c2 = self.cr1e(g1_even)
+        mu1, s1 = self._split_params(self.wf3_1_head(torch.cat([psi, c1, ch_accum0], dim=1)))
+        mu2, s2 = self._split_params(self.wf3_2_head(torch.cat([psi, c2, ch_accum0], dim=1)))
+        return mu1, s1, mu2, s2
 
-        w_h0 = torch.zeros((2 * psi_ch, psi_ch + 4 * hc, 1, 1), device=device, dtype=dtype)
-        w_h0[:psi_ch, :psi_ch] = self.wf2_a_head[0].weight[:, :psi_ch]
-        w_h0[:psi_ch, psi_ch : psi_ch + 2 * hc] = self.wf2_a_head[0].weight[:, psi_ch:]
-        w_h0[psi_ch:, :psi_ch] = self.wf2_b_head[0].weight[:, :psi_ch]
-        w_h0[psi_ch:, psi_ch + 2 * hc :] = self.wf2_b_head[0].weight[:, psi_ch:]
-        b_h0 = torch.cat([self.wf2_a_head[0].bias, self.wf2_b_head[0].bias], dim=0).contiguous()
+    def predict_wf3_idx(self, g1_even: torch.Tensor, ch_accum0: torch.Tensor, psi: torch.Tensor):
+        c1 = self.sp1(g1_even)
+        c2 = self.cr1e(g1_even)
+        mu1, ls1 = self.wf3_1_head(torch.cat([psi, c1, ch_accum0], dim=1)).chunk(2, dim=1)
+        mu2, ls2 = self.wf3_2_head(torch.cat([psi, c2, ch_accum0], dim=1)).chunk(2, dim=1)
+        return mu1, mu2, log_sigmas_to_scale_indices_torch(torch.cat([ls1, ls2], dim=1))
 
-        w_h2 = torch.zeros((4 * hc, 2 * psi_ch, 1, 1), device=device, dtype=dtype)
-        w_h2[0:hc, :psi_ch] = self.wf2_a_head[2].weight[0:hc]
-        w_h2[hc : 2 * hc, psi_ch:] = self.wf2_b_head[2].weight[0:hc]
-        w_h2[2 * hc : 3 * hc, :psi_ch] = self.wf2_a_head[2].weight[hc : 2 * hc]
-        w_h2[3 * hc : 4 * hc, psi_ch:] = self.wf2_b_head[2].weight[hc : 2 * hc]
-        b_h2 = torch.cat(
-            [
-                self.wf2_a_head[2].bias[0:hc],
-                self.wf2_b_head[2].bias[0:hc],
-                self.wf2_a_head[2].bias[hc : 2 * hc],
-                self.wf2_b_head[2].bias[hc : 2 * hc],
-            ],
-            dim=0,
-        ).contiguous()
+    def predict_wf4(self, g2_even: torch.Tensor, ch_accum01: torch.Tensor, psi: torch.Tensor):
+        c2 = self.sp2(g2_even)
+        c3 = self.cr2e(g2_even)
+        mu2, s2 = self._split_params(self.wf4_2_head(torch.cat([psi, c2, ch_accum01], dim=1)))
+        mu3, s3 = self._split_params(self.wf4_3_head(torch.cat([psi, c3, ch_accum01], dim=1)))
+        return mu2, s2, mu3, s3
 
-        pack = (w_dw, w_pw, b_pw, w_h0, b_h0, w_h2, b_h2)
-        self._wf2_fused_cache = (ver_key, pack)
-        return pack
+    def predict_wf4_idx(self, g2_even: torch.Tensor, ch_accum01: torch.Tensor, psi: torch.Tensor):
+        c2 = self.sp2(g2_even)
+        c3 = self.cr2e(g2_even)
+        mu2, ls2 = self.wf4_2_head(torch.cat([psi, c2, ch_accum01], dim=1)).chunk(2, dim=1)
+        mu3, ls3 = self.wf4_3_head(torch.cat([psi, c3, ch_accum01], dim=1)).chunk(2, dim=1)
+        return mu2, mu3, log_sigmas_to_scale_indices_torch(torch.cat([ls2, ls3], dim=1))
 
-    def predict_wf2(
-        self, r_a_even_masked: torch.Tensor, psi: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        ctx_a = self.spatial_a(r_a_even_masked)
-        ctx_b1 = self.cross_b1(r_a_even_masked)
-        mu_a2, sig_a2 = self._split_params(self.wf2_a_head(torch.cat([psi, ctx_a], dim=1)))
-        mu_b1, sig_b1 = self._split_params(self.wf2_b_head(torch.cat([psi, ctx_b1], dim=1)))
-        return mu_a2, sig_a2, mu_b1, sig_b1
+    def predict_wf5(self, g3_even: torch.Tensor, ch_accum012: torch.Tensor, psi: torch.Tensor):
+        c3 = self.sp3(g3_even)
+        return self._split_params(self.wf5_3_head(torch.cat([psi, c3, ch_accum012], dim=1)))
 
-    def predict_wf2_idx(
-        self, r_a_even_masked: torch.Tensor, psi: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        hc = self.half_ch
-        w_dw, w_pw, b_pw, w_h0, b_h0, w_h2, b_h2 = self._get_eval_wf2_fused(
-            r_a_even_masked.device, r_a_even_masked.dtype
-        )
-        h_dw = F.conv2d(r_a_even_masked, w_dw, padding=2, groups=hc)
-        ctx_ab = F.conv2d(h_dw, w_pw, b_pw)
-        h0 = F.gelu(F.conv2d(torch.cat([psi, ctx_ab], dim=1), w_h0, b_h0))
-        out = F.conv2d(h0, w_h2, b_h2)
-        return out[:, 0:hc], out[:, hc : 2 * hc], log_sigmas_to_scale_indices_torch(out[:, 2 * hc :])
-
-    def predict_wf3(
-        self, r_a_full: torch.Tensor, r_b_even_masked: torch.Tensor, psi: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        ctx_b_sp = self.spatial_b(r_b_even_masked)
-        ctx_b_ch = self.cross_b2(r_a_full)
-        return self._split_params(self.wf3_b_head(torch.cat([psi, ctx_b_sp, ctx_b_ch], dim=1)))
-
-    def _get_eval_wf3_fused(self, device: torch.device, dtype: torch.dtype):
-        ver_key = (
-            str(device),
-            dtype,
-            self.spatial_b[0].weight._version,
-            self.spatial_b[1].weight._version,
-            self.cross_b2[0].weight._version,
-            self.cross_b2[1].weight._version,
-        )
-        cached = getattr(self, "_wf3_fused_cache", None)
-        if cached is not None and cached[0] == ver_key:
-            return cached[1]
-
-        hc = self.half_ch
-        w_sb0 = self.spatial_b[0].weight
-        w_cb2_5x5 = F.pad(self.cross_b2[0].weight, (1, 1, 1, 1))
-        w_dw = torch.cat([w_sb0, w_cb2_5x5], dim=0).contiguous()
-
-        w_pw = torch.zeros((4 * hc, 2 * hc, 1, 1), device=device, dtype=dtype)
-        w_pw[: 2 * hc, :hc] = self.spatial_b[1].weight
-        w_pw[2 * hc :, hc:] = self.cross_b2[1].weight
-        b_pw = torch.cat([self.spatial_b[1].bias, self.cross_b2[1].bias], dim=0).contiguous()
-
-        pack = (w_dw, w_pw, b_pw)
-        self._wf3_fused_cache = (ver_key, pack)
-        return pack
-
-    def predict_wf3_idx(
-        self, r_a_full: torch.Tensor, r_b_even_masked: torch.Tensor, psi: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        hc = self.half_ch
-        w_dw, w_pw, b_pw = self._get_eval_wf3_fused(r_a_full.device, r_a_full.dtype)
-        h_dw = F.conv2d(torch.cat([r_b_even_masked, r_a_full], dim=1), w_dw, padding=2, groups=2 * hc)
-        ctx_b = F.conv2d(h_dw, w_pw, b_pw)
-        mu, log_s = self.wf3_b_head(torch.cat([psi, ctx_b], dim=1)).chunk(2, dim=1)
-        return mu, log_sigmas_to_scale_indices_torch(log_s)
+    def predict_wf5_idx(self, g3_even: torch.Tensor, ch_accum012: torch.Tensor, psi: torch.Tensor):
+        c3 = self.sp3(g3_even)
+        mu3, ls3 = self.wf5_3_head(torch.cat([psi, c3, ch_accum012], dim=1)).chunk(2, dim=1)
+        return mu3, log_sigmas_to_scale_indices_torch(ls3)
 
 
 # =====================================================================
@@ -1238,19 +1186,20 @@ class ResoaV1Codec(nn.Module):
     - Continuous variable-rate log-linear gain banks across q_level in [0.0, 3.0]
     """
 
-    def __init__(self, latent_ch: int = 96, hyper_ch: int = 64, motion_ch: int = 32):
+    def __init__(self, latent_ch: int = 128, hyper_ch: int = 96, motion_ch: int = 32, tcm_ch: int = 48):
         super().__init__()
         self.latent_ch = latent_ch
         self.hyper_ch = hyper_ch
         self.motion_ch = motion_ch
+        self.tcm_ch = tcm_ch
         self.default_q_level: float = 2.0
 
         self.dwt = LiftingDWT2D()
-        self.encoder = AnalysisEncoder(in_ch=36, latent_ch=latent_ch)
-        self.motion = QuantizedLatentMotionCodec(base_ch=12, motion_ch=motion_ch, ent_ctx_ch=48)
-        self.hyper = HyperpriorCodec(latent_ch=latent_ch, hyper_ch=hyper_ch, out_ch=144)
-        self.context = SCCharmContextModel(latent_ch=latent_ch, phi_ch=144, temp_ctx_ch=48)
-        self.decoder = LightweightSynthesisDecoder(latent_ch=latent_ch, out_ch=12)
+        self.encoder = AnalysisEncoder(in_ch=36, latent_ch=latent_ch, tcm_ch=tcm_ch)
+        self.motion = QuantizedLatentMotionCodec(base_ch=12, motion_ch=motion_ch, ent_ctx_ch=48, tcm_ch=tcm_ch)
+        self.hyper = HyperpriorCodec(latent_ch=latent_ch, hyper_ch=hyper_ch, out_ch=192)
+        self.context = SCCharmContextModel(latent_ch=latent_ch, phi_ch=192, temp_ctx_ch=48)
+        self.decoder = LightweightSynthesisDecoder(latent_ch=latent_ch, out_ch=12, tcm_ch=tcm_ch)
         self.detail_predictor = CrossBandDetailPredictor(base_ch=12, det_ch=3)
         # v3.0 Nonlinear H/4 Post-Synthesis Residual Refiner (1,140 params, <0.4ms @ 4K, zero-init -> identity at ep 0)
         self.post_fuse = nn.Sequential(
@@ -1374,32 +1323,57 @@ class ResoaV1Codec(nn.Module):
         phi = self.hyper.decode(z_bar_ste + self.z_mean)
         psi = self.context.fuse_prior(phi, temp_ent_ctx)
 
-        # 5. Exact 3-Wavefront SC-ChARM Context Model (Zero Train/Test Conditioning Mismatch!)
-        hc = self.latent_ch // 2
-        r_a = r_scaled[:, :hc]
-        r_b = r_scaled[:, hc:]
-        even_mask, odd_mask = self.context.get_checkerboard_mask(r_a.shape, r_a.device, r_a.dtype)
+        # 5. Exact 5-Wavefront 4-Group SC-ChARM-4G Context Model (Zero Train/Test Conditioning Mismatch!)
+        gc = self.latent_ch // 4
+        g0, g1, g2, g3 = r_scaled.chunk(4, dim=1)
+        even_mask, odd_mask = self.context.get_checkerboard_mask(g0.shape, g0.device, g0.dtype)
+        _q = (lambda x, m: self.ste_round(x - m) + m) if self.training else (lambda x, m: torch.round(x - m) + m)
 
-        # Wavefront 1: Slice A Even (v3.0 conditioned on phi + full temporal-spatial psi!)
-        mu_a1, sig_a1 = self.context.predict_wf1(phi, psi)
-        ra1_hat = (self.ste_round(r_a - mu_a1) + mu_a1) if self.training else (torch.round(r_a - mu_a1) + mu_a1)
-        ra_even_masked = ra1_hat * even_mask
+        # WF1 (12.5%): G0_even
+        mu0e, sig0e = self.context.predict_wf1(phi, psi)
+        g0_even = _q(g0, mu0e) * even_mask
 
-        # Wavefront 2: Slice A Odd + Slice B Even
-        mu_a2, sig_a2, mu_b1, sig_b1 = self.context.predict_wf2(ra_even_masked, psi)
-        ra2_hat = (self.ste_round(r_a - mu_a2) + mu_a2) if self.training else (torch.round(r_a - mu_a2) + mu_a2)
-        rb1_hat = (self.ste_round(r_b - mu_b1) + mu_b1) if self.training else (torch.round(r_b - mu_b1) + mu_b1)
-        ra_full_hat = ra_even_masked + ra2_hat * odd_mask
-        rb_even_masked = rb1_hat * even_mask
+        # WF2 (25%): G0_odd + G1_even
+        mu0o, sig0o, mu1e, sig1e = self.context.predict_wf2(g0_even, psi)
+        g0_full = g0_even + _q(g0, mu0o) * odd_mask
+        g1_even = _q(g1, mu1e) * even_mask
+        ch_acc = self.context.ch_proj0(g0_full)
 
-        # Wavefront 3: Slice B Odd
-        mu_b2, sig_b2 = self.context.predict_wf3(ra_full_hat, rb_even_masked, psi)
-        rb2_hat = (self.ste_round(r_b - mu_b2) + mu_b2) if self.training else (torch.round(r_b - mu_b2) + mu_b2)
-        rb_full_hat = rb_even_masked + rb2_hat * odd_mask
+        # WF3 (25%): G1_odd + G2_even
+        mu1o, sig1o, mu2e, sig2e = self.context.predict_wf3(g1_even, ch_acc, psi)
+        g1_full = g1_even + _q(g1, mu1o) * odd_mask
+        g2_even = _q(g2, mu2e) * even_mask
+        ch_acc = ch_acc + self.context.ch_proj1(g1_full)
 
-        mu_full = torch.cat([mu_a1 * even_mask + mu_a2 * odd_mask, mu_b1 * even_mask + mu_b2 * odd_mask], dim=1)
-        sig_full = torch.cat([sig_a1 * even_mask + sig_a2 * odd_mask, sig_b1 * even_mask + sig_b2 * odd_mask], dim=1)
-        r_hat_scaled = torch.cat([ra_full_hat, rb_full_hat], dim=1)
+        # WF4 (25%): G2_odd + G3_even
+        mu2o, sig2o, mu3e, sig3e = self.context.predict_wf4(g2_even, ch_acc, psi)
+        g2_full = g2_even + _q(g2, mu2o) * odd_mask
+        g3_even = _q(g3, mu3e) * even_mask
+        ch_acc = ch_acc + self.context.ch_proj2(g2_full)
+
+        # WF5 (12.5%): G3_odd
+        mu3o, sig3o = self.context.predict_wf5(g3_even, ch_acc, psi)
+        g3_full = g3_even + _q(g3, mu3o) * odd_mask
+
+        mu_full = torch.cat(
+            [
+                mu0e * even_mask + mu0o * odd_mask,
+                mu1e * even_mask + mu1o * odd_mask,
+                mu2e * even_mask + mu2o * odd_mask,
+                mu3e * even_mask + mu3o * odd_mask,
+            ],
+            dim=1,
+        )
+        sig_full = torch.cat(
+            [
+                sig0e * even_mask + sig0o * odd_mask,
+                sig1e * even_mask + sig1o * odd_mask,
+                sig2e * even_mask + sig2o * odd_mask,
+                sig3e * even_mask + sig3o * odd_mask,
+            ],
+            dim=1,
+        )
+        r_hat_scaled = torch.cat([g0_full, g1_full, g2_full, g3_full], dim=1)
 
         r_eval = (r_scaled + torch.empty_like(r_scaled).uniform_(-0.5, 0.5)) if self.training else r_hat_scaled
         p_r = self.gaussian_likelihood(r_eval, mu_full, sig_full)
@@ -1546,29 +1520,49 @@ class ResoaV1Codec(nn.Module):
                     psi = self.context.fuse_prior(phi, temp_ctx_det)
 
                     r_cast = r_opt.to(dtype)
-                    r_a, r_b = r_cast[:, :hc], r_cast[:, hc:]
+                    g0, g1, g2, g3 = r_cast.chunk(4, dim=1)
+                    _ste = lambda x, m: (x - m) + (torch.round(x - m) - (x - m)).detach() + m
 
-                    mu_a1, sig_a1 = self.context.predict_wf1(phi, psi)
-                    da1 = r_a - mu_a1
-                    ra1_ste = (da1 + (torch.round(da1) - da1).detach() + mu_a1) * even_mask
+                    mu0e, sig0e = self.context.predict_wf1(phi, psi)
+                    g0_e = _ste(g0, mu0e) * even_mask
 
-                    mu_a2, sig_a2, mu_b1, sig_b1 = self.context.predict_wf2(ra1_ste, psi)
-                    da2 = r_a - mu_a2
-                    db1 = r_b - mu_b1
-                    ra_full = ra1_ste + (da2 + (torch.round(da2) - da2).detach() + mu_a2) * odd_mask
-                    rb1_ste = (db1 + (torch.round(db1) - db1).detach() + mu_b1) * even_mask
+                    mu0o, sig0o, mu1e, sig1e = self.context.predict_wf2(g0_e, psi)
+                    g0_f = g0_e + _ste(g0, mu0o) * odd_mask
+                    g1_e = _ste(g1, mu1e) * even_mask
+                    ch_a = self.context.ch_proj0(g0_f)
 
-                    mu_b2, sig_b2 = self.context.predict_wf3(ra_full, rb1_ste, psi)
-                    db2 = r_b - mu_b2
-                    rb_full = rb1_ste + (db2 + (torch.round(db2) - db2).detach() + mu_b2) * odd_mask
+                    mu1o, sig1o, mu2e, sig2e = self.context.predict_wf3(g1_e, ch_a, psi)
+                    g1_f = g1_e + _ste(g1, mu1o) * odd_mask
+                    g2_e = _ste(g2, mu2e) * even_mask
+                    ch_a = ch_a + self.context.ch_proj1(g1_f)
+
+                    mu2o, sig2o, mu3e, sig3e = self.context.predict_wf4(g2_e, ch_a, psi)
+                    g2_f = g2_e + _ste(g2, mu2o) * odd_mask
+                    g3_e = _ste(g3, mu3e) * even_mask
+                    ch_a = ch_a + self.context.ch_proj2(g2_f)
+
+                    mu3o, sig3o = self.context.predict_wf5(g3_e, ch_a, psi)
+                    g3_f = g3_e + _ste(g3, mu3o) * odd_mask
 
                     mu_full = torch.cat(
-                        [mu_a1 * even_mask + mu_a2 * odd_mask, mu_b1 * even_mask + mu_b2 * odd_mask], dim=1
+                        [
+                            mu0e * even_mask + mu0o * odd_mask,
+                            mu1e * even_mask + mu1o * odd_mask,
+                            mu2e * even_mask + mu2o * odd_mask,
+                            mu3e * even_mask + mu3o * odd_mask,
+                        ],
+                        dim=1,
                     ).float()
                     sig_full = torch.cat(
-                        [sig_a1 * even_mask + sig_a2 * odd_mask, sig_b1 * even_mask + sig_b2 * odd_mask], dim=1
+                        [
+                            sig0e * even_mask + sig0o * odd_mask,
+                            sig1e * even_mask + sig1o * odd_mask,
+                            sig2e * even_mask + sig2o * odd_mask,
+                            sig3e * even_mask + sig3o * odd_mask,
+                        ],
+                        dim=1,
                     ).float()
-                    r_ste = torch.cat([ra_full, rb_full], dim=1)
+                    r_ste = torch.cat([g0_f, g1_f, g2_f, g3_f], dim=1)
 
                     # Exact overflow-free analytical Gaussian differential bits + scale entropy
                     delta_r = r_opt - mu_full
