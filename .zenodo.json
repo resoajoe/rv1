@@ -1,13 +1,13 @@
 {
   "title": "Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming",
-  "description": "Open-source, clean-room wavelet-conditioned unified variable-rate neural video codec (v2.0.0) with 4-group multi-offset H/8 warping, feature-domain conditional coding (68,688-param synthesis decoder + 264-param CrossBandDetailPredictor = 68,952 params / 137.9 KB FP16), spatial H/16 prior fusion, 16-frame dyadic GOP + MS-SSIM perceptual training, entropy-safe TensorRT FP16 support (python/rv1_trt.py), 16.0x lower measured FP16 decoder GPU memory (63.75 MB M3 / 63.94 MB Orin @ 4K, 255.0 MB @ 8K vs. 1,020 MB / 4,080 MB pixel-space baseline), pure NIST FIPS-202 SHAKE-256 selective encryption (+1 B / +0.007% overhead), 10-bit BT.2020-PQ HDR signaling, full-stack WebGPU Compute (24 WGSL shaders) + freestanding WebAssembly SIMD browser playback (22.34 ms/frame = 44.8 fps on Apple Metal-3), true native 3840x2160 4K camera decode at 28.94 ms (34.5 fps) P-frame / 28.33 ms (35.3 fps) I-frame on M3 Max (with candid physical Jetson AGX Orin v1.7.0 55.89 ms safe-TRT / 56.05 ms PyTorch FAIL readout), and honest equal-quality 5-codec benchmarks across 4 held-out Xiph clips x 32-frame GOPs (4.06x equal-PSNR / 3.75x equal-VMAF / 3.07x equal-MS-SSIM BPP vs. SVT-AV1 over a 5.61 dB overlap band; 2.85x vs. x265; 2.46x vs. x264 / 2.00x equal-MS-SSIM).",
+  "description": "Open-source, clean-room wavelet-conditioned unified variable-rate neural video codec (v3.0.0) with Low-Delay P (dt=1, <=1 DPB slot) causal coding, temporal-conditioned Wavefront-1 context (wf1_temp_head), H/32 hyperprior refinement (hs_mid), nonlinear H/4 post-synthesis fusion (post_fuse), 4-group multi-offset H/8 warping, deterministic FP32 cross-GPU entropy interop, 16.0x lower measured FP16 decoder GPU memory (63.75 MB M3 / 63.94 MB Orin @ 4K, 255.0 MB @ 8K vs. 1,020 MB / 4,080 MB pixel-space baseline), pure NIST FIPS-202 SHAKE-256 selective encryption (-1 B / -0.006% overhead), 10-bit BT.2020-PQ HDR signaling, full-stack WebGPU Compute (24 WGSL shaders) + freestanding WebAssembly SIMD browser playback (23.76 ms/frame = 42.1 fps, 33.66 dB on Apple Metal-3), physical Jetson AGX Orin v2.1.0 verification (59.11 ms safe-TRT / 60.32 ms PyTorch, 63.94 MB VRAM, 24/24 tests, exact PyTorch/TRT cross-decode), and honest equal-quality 5-codec benchmarks across 4 held-out Xiph clips x 32-frame GOPs trained on 378 FineVideo+Xiph HD clips (3.24x equal-PSNR / 2.96x equal-VMAF / 2.34x equal-MS-SSIM BPP vs. SVT-AV1 over a 5.64 dB overlap band; 2.38x vs. x265; 2.50x vs. VP9; 2.08x PSNR / 1.83x VMAF / 1.59x MS-SSIM vs. x264).",
   "creators": [
     {
       "name": "Cox, Joe",
       "affiliation": "Resoa Project"
     }
   ],
-  "version": "2.1.0",
+  "version": "3.0.0",
   "license": "apache-2.0",
   "upload_type": "software",
   "access_right": "open",

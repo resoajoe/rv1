@@ -17,6 +17,7 @@ from rv1_core import LightweightSynthesisDecoder, ResoaV1Codec
 
 ENTROPY_FP32_PREFIXES = (
     "hyper.h_s.",
+    "hyper.hs_mid.",
     "context.",
     "motion.ms_stage1.",
     "motion.v_log_scale",
@@ -99,7 +100,9 @@ def export_full_client_to_webgpu(
     client_prefixes = (
         "decoder.",
         "detail_predictor.",
+        "post_fuse.",
         "hyper.h_s.",
+        "hyper.hs_mid.",
         "context.",
         "motion.ms_stage1.",
         "motion.ms_stage2.",

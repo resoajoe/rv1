@@ -282,6 +282,11 @@ export class Rv1WebGpuDecoder {
     const bufZero48 = mkStorage(48 * yHw, GPUBufferUsage.COPY_DST);
     dev.queue.writeBuffer(bufZero48, 0, zero48);
 
+    const neutralPred = new Float32Array(12 * hw4);
+    neutralPred.fill(0.5, 0, hw4);
+    const bufNeutralPred = mkStorage(12 * hw4, GPUBufferUsage.COPY_DST);
+    dev.queue.writeBuffer(bufNeutralPred, 0, neutralPred);
+
     const zeroBand3 = new Float32Array(3 * hw2);
     const bufLH1 = mkStorage(3 * hw2, GPUBufferUsage.COPY_DST);
     const bufHL1 = mkStorage(3 * hw2, GPUBufferUsage.COPY_DST);
@@ -338,6 +343,7 @@ export class Rv1WebGpuDecoder {
       bufWrA: mkStorage(24 * hw4),
       bufWrTmp: mkStorage(24 * hw4),
       bufBPred: mkStorage(12 * hw4),
+      bufNeutralPred,
 
       bufWarpedY: mkStorage(padH * padW),
       bufLiftMid: mkStorage(2 * padH * w2),
@@ -783,6 +789,9 @@ export class Rv1WebGpuDecoder {
     const sub1 = [];
     addConv3x3(sub1, ws.bufZHat, "hyper.h_s.0.weight", "hyper.h_s.0.bias", ws.bufHyperUp1, zW, zH, 64, 256, 1, 0);
     addPs2x(sub1, ws.bufHyperUp1, ws.bufHyperH32, zW, zH, 64, 0, null, 2); // LeakyReLU(0.2)
+    if (w["hyper.hs_mid.dw.weight"]) {
+      addResBlock(sub1, ws.bufHyperH32, ws.bufHyperUp1, "hyper.hs_mid", vW, vH, 64);
+    }
     addConv3x3(sub1, ws.bufHyperH32, "hyper.h_s.3.weight", "hyper.h_s.3.bias", ws.bufHyperUp2, vW, vH, 64, 576, 1, 0);
     addPs2x(sub1, ws.bufHyperUp2, ws.bufPhi, vW, vH, 144, 0, null, 0);
 
@@ -983,6 +992,10 @@ export class Rv1WebGpuDecoder {
     }
     addPw(sub1, ws.bufPhi, "context.wf1_head.0.weight", "context.wf1_head.0.bias", ws.bufChH128A, yW, yH, 144, 128, 0, 1);
     addPw(sub1, ws.bufChH128A, "context.wf1_head.2.weight", "context.wf1_head.2.bias", ws.bufWf1Raw, yW, yH, 128, 96, 0, 0);
+    if (w["context.wf1_temp_head.0.weight"]) {
+      addPw(sub1, ws.bufPsi, "context.wf1_temp_head.0.weight", "context.wf1_temp_head.0.bias", ws.bufChH128A, yW, yH, 128, 128, 0, 1);
+      addPw(sub1, ws.bufChH128A, "context.wf1_temp_head.2.weight", "context.wf1_temp_head.2.bias", ws.bufWf1Raw, yW, yH, 128, 96, 1, 0);
+    }
     addPackSidx(sub1, ws.bufWf1Raw, null, ws.bufSidx1, hc * yHw, 1);
 
     submitDispatches(sub1, (enc) => {
@@ -1241,6 +1254,14 @@ export class Rv1WebGpuDecoder {
       addPs2x(sub4A, ws.bufUp2, ws.bufBHat, w8, h8, 12, 2, ws.bufBPred, 0);
     } else {
       addPs2x(sub4A, ws.bufUp2, ws.bufBHat, w8, h8, 12, 1, null, 0);
+    }
+    if (w["post_fuse.0.weight"]) {
+      const predBuf = isPFrame ? ws.bufBPred : ws.bufNeutralPred;
+      if (predBuf) {
+        addPwCat2(sub4A, ws.bufBHat, 12, predBuf, 12, 0, "post_fuse.0.weight", "post_fuse.0.bias", ws.bufWrA, w4, h4, 16, 1);
+        addDw3x3Gelu(sub4A, ws.bufWrA, "post_fuse.2.weight", ws.bufWrTmp, w4, h4, 16);
+        addPw(sub4A, ws.bufWrTmp, "post_fuse.4.weight", "post_fuse.4.bias", ws.bufBHat, w4, h4, 16, 12, 1, 0);
+      }
     }
 
     if (runDetailPrior) {

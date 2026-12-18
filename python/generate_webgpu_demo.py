@@ -92,10 +92,18 @@ def main():
         ckpt_path = os.path.join(ROOT_DIR, "checkpoints", "rv1_q3_high.pt")
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     codec = ResoaV1Codec()
-    codec.load_state_dict(ckpt["model"] if "model" in ckpt else ckpt)
+    codec.load_state_dict(ckpt["model"] if "model" in ckpt else ckpt, strict=False)
     # Keep entropy-path weights in exact FP32 for cross-GPU deterministic rANS interop; round-trip recon path to FP16
     codec = codec.float().eval()
-    for mod in (codec.decoder, codec.detail_predictor, codec.motion.ms_stage2, codec.motion.warp_refine, codec.motion.tcm_base_head, codec.motion.tcm_offset_head):
+    for mod in (
+        codec.decoder,
+        codec.post_fuse,
+        codec.detail_predictor,
+        codec.motion.ms_stage2,
+        codec.motion.warp_refine,
+        codec.motion.tcm_base_head,
+        codec.motion.tcm_offset_head,
+    ):
         mod.half().float()
 
     webgpu_dst = os.path.join(args.docs_dir, "webgpu")

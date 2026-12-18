@@ -136,19 +136,19 @@
     <tr><td>VP9 <code>c4, crf 57&ndash;23</code></td><td>0.044&ndash;0.543</td><td>29.30&ndash;37.36</td><td>0.940&ndash;0.990</td><td>69.3&ndash;98.9</td><td>1.30&times; (+30.4%)</td></tr>
     <tr><td>x265 <code>med, crf 40&ndash;22</code></td><td>0.021&ndash;0.268</td><td>27.30&ndash;34.83</td><td>0.903&ndash;0.985</td><td>51.1&ndash;97.9</td><td>1.45&times; (+45.3%)</td></tr>
     <tr><td>x264 <code>med, crf 40&ndash;22</code></td><td>0.026&ndash;0.288</td><td>26.59&ndash;34.85</td><td>0.884&ndash;0.985</td><td>44.5&ndash;98.1</td><td>1.68&times; (+68.5%)</td></tr>
-    <tr><td>RV1 <code>q0_low</code> (<em>q</em>=0.0, 128/128 STC)</td><td>0.1525</td><td>29.74</td><td>0.9574</td><td>73.3</td><td><strong>3.60&times; Eq-PSNR*</strong></td></tr>
-    <tr><td>RV1 <code>q1_medlow</code> (<em>q</em>=1.0, 128/128 STC)</td><td>0.2222</td><td>31.22</td><td>0.9715</td><td>85.0</td><td>(+258.9% PSNR BD-Rate)</td></tr>
-    <tr><td>RV1 <code>q2_med</code> (<em>q</em>=2.0, 128/128 STC)</td><td>0.3902</td><td>33.03</td><td>0.9816</td><td>95.4</td><td><strong>3.28&times; Eq-VMAF</strong> (+225.3%)</td></tr>
-    <tr><td>RV1 <code>q3_high</code> (<em>q</em>=2.7, 128/128 STC)</td><td>0.5686</td><td>34.47</td><td>0.9859</td><td>97.6</td><td><strong>2.80&times; Eq-SSIM</strong></td></tr>
-    <tr><td>RV1 <code>q4_uhigh</code> (<em>q</em>=3.0, 128/128 STC)</td><td>0.6783</td><td>35.22</td><td>0.9874</td><td>98.0</td><td><strong>2.55&times; x265 / 2.21&times; x264</strong></td></tr>
+    <tr><td>RV1 <code>q0_low</code> (<em>q</em>=0.0, 128/128 STC)</td><td>0.1573</td><td>30.20</td><td>0.9638</td><td>76.8</td><td><strong>3.24&times; Eq-PSNR*</strong></td></tr>
+    <tr><td>RV1 <code>q1_medlow</code> (<em>q</em>=1.0, 128/128 STC)</td><td>0.2412</td><td>31.74</td><td>0.9761</td><td>88.4</td><td>(+223.4% PSNR BD-Rate)</td></tr>
+    <tr><td>RV1 <code>q2_med</code> (<em>q</em>=2.0, 128/128 STC)</td><td>0.4188</td><td>33.44</td><td>0.9843</td><td>96.9</td><td><strong>2.96&times; Eq-VMAF</strong> (+222.5%)</td></tr>
+    <tr><td>RV1 <code>q3_high</code> (<em>q</em>=2.7, 128/128 STC)</td><td>0.6204</td><td>34.89</td><td>0.9879</td><td>98.3</td><td><strong>2.34&times; Eq-SSIM</strong></td></tr>
+    <tr><td>RV1 <code>q4_uhigh</code> (<em>q</em>=3.0, 128/128 STC)</td><td>0.7476</td><td>35.84</td><td>0.9892</td><td>98.6</td><td><strong>2.38&times; x265 / 2.08&times; x264</strong></td></tr>
   </tbody>
 </table>
-<div class="caption"><strong>Table 4:</strong> 5-codec equal-quality benchmark (4 unseen Xiph clips &times; 32 frames = 128f/pt @ 1024&times;576, GOP 32). *All 5 RV1 points decode from <strong>one committed checkpoint</strong> (208-clip FineVideo+Xiph); equal-PSNR ratio is exact log-rate quadrature over the <strong>5.48 dB overlap</strong> (29.74&ndash;35.22 dB), cutting v1.5's ~9.74&times; &rarr; <strong>3.60&times;</strong> (<strong>1.99&times;</strong> VMAF / <strong>1.82&times;</strong> MS-SSIM vs. x264).</div>
+<div class="caption"><strong>Table 4:</strong> 5-codec equal-quality benchmark (4 unseen Xiph clips &times; 32 frames = 128f/pt @ 1024&times;576, GOP 32). *All 5 RV1 v3.0 points decode from <strong>one committed checkpoint</strong> (LDP <code>dt=1</code> + temporal WF1 + 378-clip FineVideo+Xiph); equal-PSNR ratio is exact log-rate quadrature over the <strong>5.64 dB overlap</strong> (30.20&ndash;35.84 dB), cutting v1.5's ~9.74&times; &rarr; <strong>3.24&times;</strong> (<strong>2.96&times;</strong> VMAF vs. AV1; <strong>1.83&times;</strong> VMAF / <strong>1.59&times;</strong> MS-SSIM vs. x264).</div>
 </div>
 
 <figure class="span-all">
   <img src="figures/fig1_rd_curves.png" alt="5-Codec Real Video R-D Curves">
-  <div class="caption"><strong>Figure 4:</strong> Measured 5-codec Rate-Distortion curves (log BPP) on 4 held-out Xiph clips &times; 32-frame GOPs showing the wide 5.15 dB equal-quality overlap band where RV1 v1.7 achieves 4.81&times; equal-PSNR / 4.43&times; equal-VMAF / 3.57&times; equal-MS-SSIM BPP vs. SVT-AV1 (2.82&times; vs. x264).</div>
+  <div class="caption"><strong>Figure 4:</strong> Measured 5-codec Rate-Distortion curves (log BPP) on 4 held-out Xiph clips &times; 32-frame GOPs showing the wide 5.64 dB equal-quality overlap band where RV1 v3.0 achieves 3.24&times; equal-PSNR / 2.96&times; equal-VMAF / 2.34&times; equal-MS-SSIM BPP vs. SVT-AV1 (2.08&times; PSNR / 1.83&times; VMAF / 1.59&times; MS-SSIM vs. x264).</div>
 </figure>
 
 <h2>5. Candid Assessment: Strengths &amp; Open Gaps</h2>
