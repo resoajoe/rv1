@@ -463,9 +463,18 @@ class CrossBandDetailPredictor(nn.Module):
         self.ps = nn.PixelShuffle(2)
         nn.init.normal_(self.out_proj.weight, mean=0.0, std=0.002)
         nn.init.zeros_(self.out_proj.bias)
+        # v3.1 zero-init 2-block 24-ch H/4 residual branch (+2,064 params = 4 KB FP16, identity at ep 0)
+        self.res_in = nn.Conv2d(base_ch, 24, kernel_size=1)
+        self.res1 = DepthwiseResBlock(24)
+        self.res2 = DepthwiseResBlock(24)
+        self.res_out = nn.Conv2d(24, det_ch * 4, kernel_size=1)
+        nn.init.zeros_(self.res_out.weight)
+        nn.init.zeros_(self.res_out.bias)
 
     def forward(self, b_hat: torch.Tensor) -> torch.Tensor:
-        return self.ps(self.out_proj(self.act(self.dw(b_hat))))
+        base_out = self.out_proj(self.act(self.dw(b_hat)))
+        deep_out = self.res_out(self.res2(self.res1(self.act(self.res_in(b_hat)))))
+        return self.ps(base_out + deep_out)
 
 
 # =====================================================================
@@ -655,6 +664,15 @@ class QuantizedLatentMotionCodec(nn.Module):
         nn.init.zeros_(self.tcm_base_head[-2].bias)
 
         self.v_log_scale = nn.Parameter(torch.zeros(1, motion_ch, 1, 1))
+        # v3.1 H/32 2-wavefront checkerboard spatial context for motion latents v_hat (zero-init -> identity at ep 0)
+        self.v_ctx_head = nn.Sequential(
+            nn.Conv2d(motion_ch, motion_ch, kernel_size=5, padding=2, groups=motion_ch, bias=False),
+            nn.Conv2d(motion_ch, 64, kernel_size=1),
+            nn.GELU(),
+            nn.Conv2d(64, motion_ch * 2, kernel_size=1),
+        )
+        nn.init.zeros_(self.v_ctx_head[3].weight)
+        nn.init.zeros_(self.v_ctx_head[3].bias)
 
         # Fixed 1-call 5x5 stride-2 LeGall 5/3 filter bank
         low = torch.tensor([-0.125, 0.25, 0.75, 0.25, -0.125], dtype=torch.float32)
@@ -828,6 +846,17 @@ class QuantizedLatentMotionCodec(nn.Module):
         b_pred, ll1_warped = self.warp_and_dwt_base(ll1_ref_hat, flow_half, alpha, m_ctx, f_warp_h8)
         return b_pred, flow_half, ll1_warped, alpha, temp_ent_ctx
 
+    def predict_v_odd(self, v_even_masked: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        raw = self.v_ctx_head(v_even_masked)
+        mu, dls = raw.chunk(2, dim=1)
+        ls = torch.clamp(self.v_log_scale + dls, min=-2.2, max=3.6)
+        return mu, torch.exp(ls)
+
+    def predict_v_odd_idx(self, v_even_masked: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        raw = self.v_ctx_head(v_even_masked)
+        mu, dls = raw.chunk(2, dim=1)
+        return mu, log_sigmas_to_scale_indices_torch(self.v_log_scale + dls)
+
     def decode(
         self, v_hat: torch.Tensor, ll1_ref_hat: torch.Tensor, dwt: Optional[LiftingDWT2D] = None
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -864,6 +893,17 @@ class HyperpriorCodec(nn.Module):
 
     def encode(self, r_scaled: torch.Tensor) -> torch.Tensor:
         return self.h_a(r_scaled)
+
+    def predict_v_odd(self, v_even_masked: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        raw = self.v_ctx_head(v_even_masked)
+        mu, dls = raw.chunk(2, dim=1)
+        ls = torch.clamp(self.v_log_scale + dls, min=-2.2, max=3.6)
+        return mu, torch.exp(ls)
+
+    def predict_v_odd_idx(self, v_even_masked: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        raw = self.v_ctx_head(v_even_masked)
+        mu, dls = raw.chunk(2, dim=1)
+        return mu, log_sigmas_to_scale_indices_torch(self.v_log_scale + dls)
 
     def decode(self, z_hat: torch.Tensor) -> torch.Tensor:
         h = self.h_s[2](self.h_s[1](self.h_s[0](z_hat)))
@@ -1353,10 +1393,16 @@ class ResoaV1Codec(nn.Module):
             ll1_warped = LL1.detach()
         else:
             v_raw = self.motion.encode(LL1, ll1_ref_hat) * gv_enc
-            v_noisy = v_raw + torch.empty_like(v_raw).uniform_(-0.5, 0.5) if self.training else torch.round(v_raw)
-            v_hat_ste = self.ste_round(v_raw) if self.training else v_noisy
-            v_scale = torch.exp(torch.clamp(self.motion.v_log_scale, min=-2.2, max=3.6))
-            p_v = self.gaussian_likelihood(v_noisy, torch.zeros_like(v_noisy), v_scale)
+            v_em, v_om = self.context.get_checkerboard_mask(v_raw.shape, v_raw.device, v_raw.dtype)
+            v_scale = torch.exp(torch.clamp(self.motion.v_log_scale, min=-2.2, max=3.6)).expand_as(v_raw)
+            v_even_hat = (self.ste_round(v_raw) if self.training else torch.round(v_raw)) * v_em
+            mu_v_odd, sig_v_odd = self.motion.predict_v_odd(v_even_hat)
+            v_odd_hat = ((self.ste_round(v_raw - mu_v_odd) + mu_v_odd) if self.training else (torch.round(v_raw - mu_v_odd) + mu_v_odd)) * v_om
+            v_hat_ste = v_even_hat + v_odd_hat
+            mu_v_full = mu_v_odd * v_om
+            sig_v_full = v_scale * v_em + sig_v_odd * v_om
+            v_eval = (v_raw + torch.empty_like(v_raw).uniform_(-0.5, 0.5)) if self.training else v_hat_ste
+            p_v = self.gaussian_likelihood(v_eval, mu_v_full, sig_v_full)
             bpp_m = -torch.sum(torch.log2(p_v)) / num_pixels
             b_pred, flow, ll1_warped, alpha, temp_ent_ctx = self.motion.decode_with_context(
                 v_hat_ste * gv_dec, ll1_ref_hat, f_ref_hat=f_ref_hat

@@ -172,7 +172,11 @@ def _compute_clip_rd_loss(
             else torch.zeros((), device=device)
         )
         percept_term = (
-            lmbda_t * (255.0 ** 2) * 0.0028 * msssim_weight * _ms_ssim_loss(out["rgb_hat"], x_t)
+            lmbda_t
+            * (255.0 ** 2)
+            * 0.0028
+            * msssim_weight
+            * (0.50 * _ms_ssim_loss(out["rgb_hat"], x_t) + 0.50 * _ms_ssim_loss(out["rgb_sfu_hat"], x_t))
             if msssim_weight > 0.0
             else torch.zeros((), device=device)
         )
@@ -182,10 +186,10 @@ def _compute_clip_rd_loss(
             + lmbda_t
             * (255.0 ** 2)
             * (
-                0.58 * mse_full_rgb
-                + 0.24 * mse_sfu_rgb
-                + 0.18 * mse_ll1_rgb
-                + 0.16 * mse_detail_prior
+                0.46 * mse_full_rgb
+                + 0.40 * mse_sfu_rgb
+                + 0.14 * mse_ll1_rgb
+                + 0.24 * mse_detail_prior
                 + 0.05 * mse_sub
                 + warp_term
             )
@@ -448,6 +452,7 @@ def main():
             *list(model.motion.tcm_ent_proj.parameters()),
             *list(model.motion.tcm_base_head.parameters()),
             *list(model.motion.tcm_offset_head.parameters()),
+            *list(model.motion.v_ctx_head.parameters()),
             *list(model.decoder.tcm_synth_fuse.parameters()),
             *list(model.context.prior_spatial.parameters()),
             *list(model.context.wf1_temp_head.parameters()),

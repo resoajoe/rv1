@@ -1941,11 +1941,76 @@ function downsampleFlow4xTcm(flowHalf, h2, w2) {
   return out;
 }
 
-function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeights, fRefHat = null, wasm = null) {
+export function decodeMotionLatentVHat(segMotion, qLevel, vH, vW, clientWeights, wasm = null) {
   const motionCh = 32;
+  const vHw = vH * vW;
+  const vLogScale = clientWeights["motion.v_log_scale"].data;
+  const vSidx = new Uint8Array(motionCh * vHw);
+  for (let c = 0; c < motionCh; c++) {
+    const idx = sigmaToScaleIdx(Math.exp(Math.min(3.6, Math.max(-2.2, vLogScale[c]))));
+    vSidx.fill(idx, c * vHw, (c + 1) * vHw);
+  }
+  const gvDec = interpLogGainDec(clientWeights["log_gain_v_dec"], qLevel, motionCh);
+  const vHat = new Float32Array(motionCh * vHw);
+  if (clientWeights["motion.v_ctx_head.0.weight"]) {
+    const dv = new DataView(segMotion.buffer, segMotion.byteOffset, segMotion.byteLength);
+    const lenVe = dv.getUint32(0, true);
+    const veBytes = segMotion.subarray(4, 4 + lenVe);
+    const voBytes = segMotion.subarray(4 + lenVe);
+    const vBuf = wasm ? new Float32Array(motionCh * vHw) : new Int32Array(motionCh * vHw);
+    if (wasm) {
+      wasm.ransDecodeCheckerboardFloat32(veBytes, vSidx, motionCh, vH, vW, 0, null, 0n, vBuf, 0);
+    } else {
+      ransDecodeCheckerboardIdxMt(veBytes, vSidx, motionCh, vH, vW, 0, null, 0n, vBuf, 0);
+    }
+    const vEven = new Float32Array(motionCh * vHw);
+    for (let c = 0; c < motionCh; c++) {
+      const b = c * vHw;
+      for (let y = 0; y < vH; y++) for (let x = 0; x < vW; x++) if (((y + x) & 1) === 0) vEven[b + y * vW + x] = vBuf[b + y * vW + x];
+    }
+    const dw = depthwiseConv(vEven, motionCh, vH, vW, 5, clientWeights["motion.v_ctx_head.0.weight"].data, false);
+    const h1 = conv1x1(dw, motionCh, 64, vH, vW, clientWeights["motion.v_ctx_head.1.weight"].data, clientWeights["motion.v_ctx_head.1.bias"].data, 1);
+    const raw = conv1x1(h1, 64, motionCh * 2, vH, vW, clientWeights["motion.v_ctx_head.3.weight"].data, clientWeights["motion.v_ctx_head.3.bias"].data, 0);
+    const sidxO = new Uint8Array(motionCh * vHw);
+    for (let c = 0; c < motionCh; c++) {
+      const ls0 = vLogScale[c];
+      const b = c * vHw;
+      const dlsB = (motionCh + c) * vHw;
+      for (let i = 0; i < vHw; i++) {
+        const ls = Math.min(3.6, Math.max(-2.2, ls0 + raw[dlsB + i]));
+        sidxO[b + i] = sigmaToScaleIdx(Math.exp(ls));
+      }
+    }
+    if (wasm) {
+      wasm.ransDecodeCheckerboardFloat32(voBytes, sidxO, motionCh, vH, vW, 1, null, 0n, vBuf, 0);
+    } else {
+      ransDecodeCheckerboardIdxMt(voBytes, sidxO, motionCh, vH, vW, 1, null, 0n, vBuf, 0);
+    }
+    for (let c = 0; c < motionCh; c++) {
+      const gv = gvDec[c];
+      const b = c * vHw;
+      for (let y = 0; y < vH; y++) for (let x = 0; x < vW; x++) {
+        const p = y * vW + x;
+        const val = ((y + x) & 1) === 0 ? vEven[b + p] : vBuf[b + p] + raw[b + p];
+        vHat[b + p] = val * gv;
+      }
+    }
+    return vHat;
+  }
+  const vInt = wasm
+    ? wasm.ransDecodeGaussianIdxMt(segMotion, vSidx, motionCh * vHw)
+    : ransDecodeGaussianIdxMt(segMotion, vSidx, motionCh * vHw);
+  for (let c = 0; c < motionCh; c++) {
+    const gv = gvDec[c];
+    const off = c * vHw;
+    for (let i = 0; i < vHw; i++) vHat[off + i] = vInt[off + i] * gv;
+  }
+  return vHat;
+}
+
+function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeights, fRefHat = null, wasm = null) {
   const vH = padH >> 5;
   const vW = padW >> 5;
-  const vHw = vH * vW;
   const yH = padH >> 4;
   const yW = padW >> 4;
   const yHw = yH * yW;
@@ -1957,22 +2022,7 @@ function decodeMotionPframeJs(segMotion, qLevel, padH, padW, ll1Ref, clientWeigh
   const h2 = padH >> 1;
   const w2 = padW >> 1;
 
-  const vLogScale = clientWeights["motion.v_log_scale"].data;
-  const vSidx = new Uint8Array(motionCh * vHw);
-  for (let c = 0; c < motionCh; c++) {
-    const idx = sigmaToScaleIdx(Math.exp(Math.min(3.6, Math.max(-2.2, vLogScale[c]))));
-    vSidx.fill(idx, c * vHw, (c + 1) * vHw);
-  }
-  const vInt = wasm
-    ? wasm.ransDecodeGaussianIdxMt(segMotion, vSidx, motionCh * vHw)
-    : ransDecodeGaussianIdxMt(segMotion, vSidx, motionCh * vHw);
-  const gvDec = interpLogGainDec(clientWeights["log_gain_v_dec"], qLevel, motionCh);
-  const vHat = new Float32Array(motionCh * vHw);
-  for (let c = 0; c < motionCh; c++) {
-    const gv = gvDec[c];
-    const off = c * vHw;
-    for (let i = 0; i < vHw; i++) vHat[off + i] = vInt[off + i] * gv;
-  }
+  const vHat = decodeMotionLatentVHat(segMotion, qLevel, vH, vW, clientWeights, wasm);
 
   // ms_stage1: Conv3x3(32->256) -> PixelShuffle(2) [64, yH, yW] -> GELU -> DepthwiseResBlock(64)
   let h16 = conv3x3Dense(
@@ -2197,6 +2247,14 @@ export function runCrossBandDetailPredictorCpu(bHat, padH, padW, clientWeights) 
       clientWeights["detail_predictor.out_proj.bias"].data,
       0
     );
+    if (clientWeights["detail_predictor.res_in.weight"]) {
+      const rc = clientWeights["detail_predictor.res_in.weight"].shape[0];
+      let r = conv1x1(bHat, 12, rc, h4, w4, clientWeights["detail_predictor.res_in.weight"].data, clientWeights["detail_predictor.res_in.bias"].data, 1);
+      r = resBlockCpu(r, rc, h4, w4, clientWeights["detail_predictor.res1.dw.weight"].data, clientWeights["detail_predictor.res1.pw.weight"].data, clientWeights["detail_predictor.res1.pw.bias"].data);
+      r = resBlockCpu(r, rc, h4, w4, clientWeights["detail_predictor.res2.dw.weight"].data, clientWeights["detail_predictor.res2.pw.weight"].data, clientWeights["detail_predictor.res2.pw.bias"].data);
+      const rOut = conv1x1(r, rc, 12, h4, w4, clientWeights["detail_predictor.res_out.weight"].data, clientWeights["detail_predictor.res_out.bias"].data, 0);
+      for (let i = 0; i < dUp.length; i++) dUp[i] += rOut[i];
+    }
     return pixelShuffle2x(dUp, 3, h4, w4);
   }
   if (!clientWeights["detail_predictor.in_proj.weight"]) return null;

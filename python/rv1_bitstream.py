@@ -342,17 +342,24 @@ def encode_frame_to_nal(
         flags |= FLAG_HAS_MOTION
         ll1_ref_d = y_ref_hat.to(device=device, dtype=dtype)
         v_scaled = codec.motion.encode(LL1, ll1_ref_d) * gv_enc
-        v_sidx_t = log_sigmas_to_scale_indices_torch(codec.motion.v_log_scale)
-        v_sig_q = scale_indices_to_sigmas_torch(v_sidx_t)
+        v_em, v_om = codec.context.get_checkerboard_mask(v_scaled.shape, device, dtype)
+        v_sidx_e = log_sigmas_to_scale_indices_torch(codec.motion.v_log_scale).expand(1, -1, v_scaled.shape[2], v_scaled.shape[3])
         if use_rdoq:
-            v_q = rdoq_gaussian_quantize(v_scaled, v_sig_q, gv_dec, q_quant, kappa=0.14)
+            v_q_e = rdoq_gaussian_quantize(v_scaled, scale_indices_to_sigmas_torch(v_sidx_e), gv_dec, q_quant, kappa=0.14)
         else:
-            v_q = torch.round(v_scaled.float())
-        v_int = v_q.to(torch.int32).cpu().numpy()[0]
-        v_sigma = torch.exp(torch.clamp(codec.motion.v_log_scale.float(), min=-2.2, max=3.6))
-        v_sigma_np = v_sigma.expand_as(v_scaled).cpu().numpy()[0]
-        seg_motion = rans_encode_gaussian_mt(v_int, v_sigma_np, num_stripes=4)
-        v_hat = torch.from_numpy(v_int).unsqueeze(0).to(device=device, dtype=dtype) * gv_dec
+            v_q_e = torch.round(v_scaled.float())
+        v_even_hat = v_q_e.to(dtype) * v_em
+        mu_vo, v_sidx_o = codec.motion.predict_v_odd_idx(v_even_hat)
+        if use_rdoq:
+            v_q_o = rdoq_gaussian_quantize(v_scaled - mu_vo, scale_indices_to_sigmas_torch(v_sidx_o), gv_dec, q_quant, kappa=0.14)
+        else:
+            v_q_o = torch.round((v_scaled - mu_vo).float())
+        v_hat_scaled = v_even_hat + (v_q_o.to(dtype) + mu_vo) * v_om
+        v_bar_np = (v_q_e * v_em.float() + v_q_o * v_om.float()).to(torch.int32).cpu().numpy()[0]
+        ve_bytes = rans_encode_checkerboard_idx_mt(v_bar_np, v_sidx_e[0].cpu().numpy(), 0, num_stripes=4)
+        vo_bytes = rans_encode_checkerboard_idx_mt(v_bar_np, v_sidx_o[0].cpu().numpy(), 1, num_stripes=4)
+        seg_motion = struct.pack("<I", len(ve_bytes)) + ve_bytes + vo_bytes
+        v_hat = v_hat_scaled * gv_dec
         f_ref_d = f_ref_hat.to(device=device, dtype=dtype) if f_ref_hat is not None else None
         b_pred, flow_half, _, alpha, temp_ent_ctx = codec.motion.decode_with_context(
             v_hat, ll1_ref_d, f_ref_hat=f_ref_d
@@ -882,8 +889,17 @@ def decode_nal_to_frame(
             v_sidx = log_sigmas_to_scale_indices_torch(codec.motion.v_log_scale).cpu().numpy()[0]
             v_sidx_full = np.broadcast_to(v_sidx, v_shape).copy()
             codec._eval_v_sidx_cache = (v_key, v_sidx_full)
-        v_int = rans_decode_gaussian_idx_mt(seg_motion, v_sidx_full)
-        v_hat = torch.from_numpy(v_int).unsqueeze(0).to(device=device, dtype=dtype) * gv_dec
+        len_ve = struct.unpack_from("<I", seg_motion, 0)[0]
+        ve_bytes = seg_motion[4 : 4 + len_ve]
+        vo_bytes = seg_motion[4 + len_ve :]
+        v_buf = np.zeros(v_shape, dtype=np.int32)
+        rans_decode_checkerboard_idx_mt(ve_bytes, v_sidx_full, 0, v_buf)
+        v_em, v_om = codec.context.get_checkerboard_mask((1, *v_shape), device, dtype)
+        v_even_hat = torch.from_numpy(v_buf).unsqueeze(0).to(device=device, dtype=dtype) * v_em
+        mu_vo, v_sidx_o = codec.motion.predict_v_odd_idx(v_even_hat)
+        rans_decode_checkerboard_idx_mt(vo_bytes, v_sidx_o[0].cpu().numpy(), 1, v_buf)
+        v_odd_hat = (torch.from_numpy(v_buf).unsqueeze(0).to(device=device, dtype=dtype) + mu_vo) * v_om
+        v_hat = (v_even_hat + v_odd_hat) * gv_dec
 
     even_mask, odd_mask = codec.context.get_checkerboard_mask((1, hc, pad_h // 16, pad_w // 16), device, dtype)
     np_r_dtype = np.float16 if dtype == torch.float16 else np.int32

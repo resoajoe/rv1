@@ -27,6 +27,7 @@ import {
   computeGopHopDepth,
   computePframeMerkleTag,
   computeProvenanceDigest,
+  decodeMotionLatentVHat,
   decodeRv1EntropyAndStc,
   decryptHyperpriorSymbols,
   deriveFrameStegKey,
@@ -598,22 +599,7 @@ export class Rv1WebGpuDecoder {
         throw new Error(`P-frame ${parsed.frameIdx} requires causal GOP reference frame ${parsed.refIdx}`);
       }
 
-      const vLogScale = cw["motion.v_log_scale"].data;
-      const vSidx = new Uint8Array(32 * vHw);
-      for (let c = 0; c < 32; c++) {
-        const idx = sigmaToScaleIdx(Math.exp(Math.min(3.6, Math.max(-2.2, vLogScale[c]))));
-        vSidx.fill(idx, c * vHw, (c + 1) * vHw);
-      }
-      const vInt = wasm
-        ? wasm.ransDecodeGaussianIdxMt(parsed.segMotion, vSidx, 32 * vHw)
-        : ransDecodeGaussianIdxMt(parsed.segMotion, vSidx, 32 * vHw);
-      const gvDec = interpLogGainDec(cw["log_gain_v_dec"], parsed.qLevel, 32);
-      const vHat = new Float32Array(32 * vHw);
-      for (let c = 0; c < 32; c++) {
-        const gv = gvDec[c];
-        const off = c * vHw;
-        for (let i = 0; i < vHw; i++) vHat[off + i] = vInt[off + i] * gv;
-      }
+      const vHat = decodeMotionLatentVHat(parsed.segMotion, parsed.qLevel, vH, vW, cw, wasm);
       dev.queue.writeBuffer(ws.bufVHat, 0, vHat);
     }
 
@@ -1266,9 +1252,16 @@ export class Rv1WebGpuDecoder {
 
     if (runDetailPrior) {
       if (w["detail_predictor.dw.weight"]) {
-        // v1.7 lean 3-kernel CrossBandDetailPredictor (276 params)
+        // v1.7 lean 3-kernel + v3.1 zero-init 2-block 24-ch residual CrossBandDetailPredictor
         addDw3x3Gelu(sub4A, ws.bufBHat, "detail_predictor.dw.weight", ws.bufDetF, w4, h4, 12);
         addPw(sub4A, ws.bufDetF, "detail_predictor.out_proj.weight", "detail_predictor.out_proj.bias", ws.bufDetUp, w4, h4, 12, 12, 0, 0);
+        if (w["detail_predictor.res_in.weight"]) {
+          const rc = cw["detail_predictor.res_in.weight"].shape[0];
+          addPw(sub4A, ws.bufBHat, "detail_predictor.res_in.weight", "detail_predictor.res_in.bias", ws.bufDetF, w4, h4, 12, rc, 0, 1);
+          addResBlock(sub4A, ws.bufDetF, ws.bufDetTmp, "detail_predictor.res1", w4, h4, rc);
+          addResBlock(sub4A, ws.bufDetF, ws.bufDetTmp, "detail_predictor.res2", w4, h4, rc);
+          addPw(sub4A, ws.bufDetF, "detail_predictor.res_out.weight", "detail_predictor.res_out.bias", ws.bufDetUp, w4, h4, rc, 12, 1, 0);
+        }
         addPs2x(sub4A, ws.bufDetUp, ws.bufDBasePred3, w4, h4, 3, 0, null, 0);
       } else {
         addPw(sub4A, ws.bufBHat, "detail_predictor.in_proj.weight", "detail_predictor.in_proj.bias", ws.bufDetF, w4, h4, 12, 24, 0, 1);
