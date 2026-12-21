@@ -39,6 +39,43 @@ Resoa-V1 (**RV1 v3.0**) is an open-source, clean-room wavelet-conditioned, **uni
 
 ---
 
+## Project Outcomes, Tradeoffs & Lessons Learned (`v1.0 → v3.0`)
+
+`v3.0` represents the completed research milestone for the ultra-lightweight (`68.7k`-param `H/16` wavelet-base + scalar Level-1 detail) Resoa-V1 design. Across 11 days and 10 releases, we cut equal-quality bitrate **3.0×** vs. SVT-AV1 (`9.74× → 3.24×` PSNR; **`2.96×` VMAF**; **`1.59×` MS-SSIM / `1.83×` VMAF vs. x264**), verified `16.0×` lower GPU memory on two physical hardware architectures, shipped a live WebGPU + WASM SIMD browser decoder, and ran three follow-up ablations to map the architecture's exact Pareto frontier.
+
+### What Genuinely Held Up (Strengths)
+- **16.0× Lower Decoder GPU VRAM + 1 DPB Slot:** Empirically measured at `63.75 MB` (Apple M3 Max) and `63.94 MB` (physical Jetson AGX Orin) at 4K (`255.0 MB` at 8K) vs. `1,020 MB` / `4,080 MB` for a matched pixel-space neural baseline, with `<= 1` active DPB slot under `LDP dt=1`.
+- **~0-Bit Native Post-Quantum Encryption:** Real OpenSSL 3.5+ NIST FIPS-203 `ML-KEM-768` + pure FIPS-202 `SHAKE-256` Fisher-Yates selective encryption adds `-1 B` to `0 B` (`~0.00%`) bitrate overhead while collapsing wrong-key decodes from `36.31 dB → 11.59 dB` with `0` syntax errors.
+- **Per-Frame Cryptographic Provenance (`128/128` Verified):** Wet-Paper Viterbi STC (`h=7`, `0.000%` BER) embeds `3,309 B` `ML-DSA-65` keyframe signatures and `32 B` P-frame Merkle tags at `2.32–2.46×` lower distortion than naive LSB, detecting mid-GOP tampering across Python, C++, and Chrome.
+- **Zero-Transcode SFU Layer Dropping & Full-Stack Browser Playback:** SFU relays strip Segment 3 without decryption or inference; Chrome WebGPU (`24` WGSL kernels) + freestanding WASM SIMD decodes multi-frame `.rv1` GOPs at `42.1 fps` (`33.66 dB`, `1` DPB slot, `0` warnings) with deterministic FP32 entropy interop across Apple Metal-3 and Jetson TensorRT.
+
+### Honest Limitations & Physical Jetson AGX Orin Hardware Readout
+- **Not Competitive on Pure Compression:** `v3.0` still requires `3.24×` SVT-AV1's bits (`2.96×` VMAF) and `2.08×` H.264/`x264`'s bits (`1.83×` VMAF, `1.59×` MS-SSIM) on 4 unseen Xiph 1080p clips × 32 frames (not yet full UVG / HEVC Class B 600-frame suites).
+- **4K30 Kill Line Missed on Edge Hardware:** Physical Jetson AGX Orin 64 GB (`MAXN`, PyTorch 2.8.0 CUDA FP16, TensorRT 10.16) measured `55.89 ms` (`v1.7.0`) → `58.95 ms` (`v2.0.0`) → **`59.11 ms` (`v2.1.0`, 3 entropy-safe TRT engines; `60.32 ms` PyTorch, FAIL vs. `33.33 ms`)** because `~60%` of 4K frame time is CPU↔GPU rANS wavefront synchronization. `1080p` is real-time (`19.37 ms` / `51.6 fps` on M3 Max; `29.36 ms` / `34.1 fps` on Orin), `24/24` unit tests and `8/8` provenance pass on Orin, and all 4 PyTorch/TRT encode/decode combinations match bit-for-bit (`34.94 dB` I / `34.08 dB` P).
+- **Live Encoding Is Not Real-Time:** Single-run Orin CUDA live-encoder baseline (`scripts/benchmark_live_encoder.py`) measured `76.99 ms` (`13.0 fps`) 720p P / `133.95 ms` (`7.5 fps`) 1080p P / `478.34 ms` (`2.1 fps`) 4K P, with no ASIC encoder equivalent to NVENC/VideoToolbox.
+- **Patent Hygiene Is Design Intent, Not Legal Clearance:** Avoiding block-hybrid primitives (QTBT, DCT/DST, FIR motion filters, loop filters, CABAC) is an engineering design goal; commercial deployment still requires formal FTO review of learned-compression patents.
+
+### Documented Pareto-Frontier Ablations (Why We Stopped at `v3.0` on `main`)
+Three post-`v3.0` multi-hour GPU experiments empirically confirmed that the `68.7k`-param `H/16` wavelet-base + scalar Level-1 detail design has reached its Pareto frontier (`~3.2×` AV1 / `~1.8×` x264 VMAF):
+
+| Experiment (4 Held-Out Clips × 32f) | Equal-PSNR vs. AV1 | Equal-VMAF vs. AV1 | Equal-VMAF / SSIM vs. x264 | 4K M3 Decode | Outcome |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`v3.0.0` (`main`, released)** | `3.24×` | `2.96×` | `1.83×` / `1.59×` | **`44.09 ms`** | **Best overall balance (kept on `main`)** |
+| `v4.0-deep` (628 clips + 6 deeper ctx blocks) | **`3.17×`** | `2.87×` | `1.79×` / **`1.56×`** | `51.26 ms` | Diminishing returns (`-2.2%` BPP for `+7.2 ms`) |
+| `v4.0-arch` (`128ch` / 5-WF / `148k` dec, from scratch) | `5.29×` | `4.71×` | `~2.4×` | `57.86 ms` | `48ch` TCM hit `-65.4%` BD-Rate, but `128ch`/5-WF + no intra curriculum regressed R-D & cut VRAM edge (`16× → 10.7×`) |
+| `v3.1` (`H/32` motion ctx + e2e SFU MS-SSIM) | `3.28×` | **`2.86×`** | **`1.78×`** / `1.70×` | `48.41 ms` | Best Equal-VMAF, slight PSNR/SSIM/speed trade |
+
+**Key lesson:** Crossing `< 1.0×` vs. `x264` outright is no longer a hyperparameter or context-depth problem — it requires a fundamentally different **multi-scale `H/2–H/16` DCVC-FM-class neural codec (`10M+` params, `Vimeo-90k` 64k-clip multi-GPU training)**, which trades away RV1's `137 KB` decoder and `16×` VRAM advantage.
+
+### Where RV1 Fits vs. Where It Does Not
+- **Do NOT use RV1 as a drop-in replacement** for hardware H.264/HEVC/AV1 in bandwidth-constrained or live 4K video calling today.
+- **DO leverage RV1's proven standalone primitives & reference stack:**
+  1. Per-GOP **post-quantum E2EE framing (`ML-KEM-768` + `SHAKE-256` KDF)** over standard WebRTC/RTP payloads.
+  2. Per-frame **cryptographic provenance (`ML-DSA-65` keyframe signatures + `32 B` Merkle chains)** for tamper-evident calls, journalism, and archival streams.
+  3. Reproducible **open-source research baseline** for wavelet-conditioned neural codecs, WebGPU Compute + WASM SIMD browser decoding, and deterministic FP32 cross-GPU entropy interop.
+
+---
+
 ## Preprint, Interactive WebGPU Demo & Verified Artifacts
 
 - **Live Browser WebGPU + WASM SIMD Player (GitHub Pages):** https://resoajoe.github.io/rv1/ ([docs/index.html](docs/index.html))
@@ -96,7 +133,7 @@ python3 scripts/profile_decode_4k.py                  # Per-stage CPU/GPU profil
   title     = {Resoa-V1 (RV1): A Wavelet-Conditioned, Post-Quantum-Native Neural Video Codec with Wet-Paper Syndrome-Trellis Provenance for 4K/8K Streaming},
   year      = {2026},
   publisher = {Zenodo},
-  version   = {v3.0.0},
+  version   = {v3.0.1},
   doi       = {10.5281/zenodo.24963985},
   url       = {https://doi.org/10.5281/zenodo.24963985}
 }
